@@ -9,6 +9,7 @@ from backend.app.models.governance import (
     DataCatalogEntry,
     DataLineageEdge,
     DeadLetterEvent,
+    ProcessedEvent,
     StreamCheckpoint,
 )
 from backend.app.models.lake import (
@@ -37,6 +38,7 @@ __all__ = [
     "DataCatalogEntry",
     "DataLineageEdge",
     "DeadLetterEvent",
+    "ProcessedEvent",
     "StreamCheckpoint",
     "BatchLedger",
     "LakeSnapshot",

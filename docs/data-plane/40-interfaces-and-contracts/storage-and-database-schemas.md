@@ -57,10 +57,10 @@ class StorageBackend(ABC):
 ### 2.1 Object Key Formats
 | Layer / Dataset | Canonical Relative Key Pattern |
 |---|---|
-| `bronze_market_events` | `bronze/source=binance/stream={stream}/dt={YYYY-MM-DD}/symbol={SYMBOL}/part-{YYYYMMDDTHHMMSS}-{batch8}-{uuid8}.jsonl.zst` |
-| `silver_klines` (uncompacted) | `silver/source=binance/event_type=klines/timeframe={tf}/dt={YYYY-MM-DD}/symbol={SYMBOL}/part-{dt}-{snap8}-{uuid8}.parquet` |
-| `silver_klines` (compacted) | `silver/source=binance/event_type=klines/timeframe={tf}/dt={YYYY-MM-DD}/symbol={SYMBOL}/compacted-{dt}-{snap8}-{uuid8}.parquet` |
-| `silver_agg_trades` (part / compacted) | `silver/source=binance/event_type=agg_trades/dt={YYYY-MM-DD}/symbol={SYMBOL}/{part\|compacted}-{dt}-{snap8}-{uuid8}.parquet` |
+| `bronze_market_events` | `bronze/venue={venue}/market={market_type}/stream={stream}/dt={YYYY-MM-DD}/instrument={INST}/part-{YYYYMMDDTHHMMSS}-{uuid8}.jsonl.zst` |
+| `silver_klines` (uncompacted) | `silver/venue={venue}/market={market_type}/event_type=klines/timeframe={tf}/dt={YYYY-MM-DD}/instrument={INST}/part-{dt}-{uuid8}.parquet` |
+| `silver_klines` (compacted) | `silver/venue={venue}/market={market_type}/event_type=klines/timeframe={tf}/dt={YYYY-MM-DD}/instrument={INST}/compacted-{dt}-{uuid8}.parquet` |
+| `silver_agg_trades` (part / compacted) | `silver/venue={venue}/market={market_type}/event_type=agg_trades/dt={YYYY-MM-DD}/instrument={INST}/{part\|compacted}-{dt}-{uuid8}.parquet` |
 | `gold_analytics_marts` | `gold/dataset=analytics_marts/timeframe={tf}/dt={YYYY-MM-DD}/symbol={SYMBOL}/mart-{dt}-{snap8}.parquet` |
 | `gold_feature_sets` | `gold/dataset=feature_sets/timeframe={tf}/dt={YYYY-MM-DD}/symbol={SYMBOL}/features-{dt}-{snap8}.parquet` |
 

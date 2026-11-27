@@ -307,6 +307,117 @@ class DataQualityService:
         )
 
     @staticmethod
+    async def evaluate_exchange_tickers(
+        db: AsyncSession,
+        venue: str,
+        instrument_id: str,
+        tickers: List[Dict[str, Any]],
+        check_mode: str = "STREAM",
+        commit: bool = True,
+    ) -> DataQualityRun:
+        """Validate multi-venue ticker provenance, quote currency, duplicates, and bid/ask spread."""
+        start_time = datetime.now(timezone.utc)
+        venue_low = venue.strip().lower()
+        inst_up = instrument_id.strip().upper()
+        row_count = len(tickers)
+
+        run = DataQualityRun(
+            dataset_name=f"silver_tickers_{venue_low}_{inst_up.lower()}",
+            check_mode=check_mode.upper(),
+            symbol=inst_up.replace("-", ""),
+            timeframe="tick",
+            run_timestamp=start_time.replace(tzinfo=None),
+            evaluated_row_count=row_count,
+            status="PASSED",
+        )
+        db.add(run)
+        await db.flush()
+
+        if row_count == 0:
+            return await DataQualityService._finalize_empty_run(
+                db=db,
+                run=run,
+                symbol=inst_up,
+                rule_id="DQ-TKR-VOL-00",
+                rule_name="Exchange Ticker Minimum Row Count",
+                message=f"No ticker events provided for {venue_low}:{inst_up}.",
+                start_time=start_time,
+                commit=commit,
+            )
+
+        prov_failures = 0
+        quote_failures = 0
+        spread_failures = 0
+        seen_ids: set[str] = set()
+        dup_failures = 0
+        for t in tickers:
+            t_venue = str(t.get("venue") or "").lower()
+            t_inst = str(t.get("instrument_id") or "").upper()
+            t_quote = str(t.get("quote_asset") or "").upper()
+            t_ptype = str(t.get("price_type") or "")
+            if not t_venue or not t_inst or not t_ptype:
+                prov_failures += 1
+            if not t_quote or (inst_up.endswith("-USD") and t_quote == "USDT"):
+                quote_failures += 1
+            eid = str(t.get("event_id") or "")
+            if eid:
+                if eid in seen_ids:
+                    dup_failures += 1
+                else:
+                    seen_ids.add(eid)
+            price = t.get("price")
+            bid = t.get("best_bid")
+            ask = t.get("best_ask")
+            if price is None or float(price) <= 0 or (bid is not None and ask is not None and float(bid) > float(ask)):
+                spread_failures += 1
+
+        results = [
+            DataQualityResult(
+                run_id=run.id,
+                rule_id="DQ-TKR-PRV-01",
+                rule_name="Multi-Venue Ticker Source Identity",
+                category="PROVENANCE",
+                severity="ERROR",
+                status="PASS" if prov_failures == 0 else "FAIL",
+                failed_records_count=prov_failures,
+                message="All tickers include venue, instrument_id, and price_type." if prov_failures == 0 else f"{prov_failures} tickers lack provenance.",
+            ),
+            DataQualityResult(
+                run_id=run.id,
+                rule_id="DQ-TKR-CUR-01",
+                rule_name="Ticker Quote Currency Isolation (USD vs USDT)",
+                category="INTEGRITY",
+                severity="CRITICAL",
+                status="PASS" if quote_failures == 0 else "FAIL",
+                failed_records_count=quote_failures,
+                message="Quote currency matches native instrument." if quote_failures == 0 else f"{quote_failures} tickers have invalid/conflated quote_asset.",
+            ),
+            DataQualityResult(
+                run_id=run.id,
+                rule_id="DQ-TKR-UNI-01",
+                rule_name="Ticker Event ID Uniqueness",
+                category="INTEGRITY",
+                severity="CRITICAL",
+                status="PASS" if dup_failures == 0 else "FAIL",
+                failed_records_count=dup_failures,
+                message="All ticker event IDs are unique." if dup_failures == 0 else f"{dup_failures} duplicate ticker event IDs found.",
+            ),
+            DataQualityResult(
+                run_id=run.id,
+                rule_id="DQ-TKR-FIN-01",
+                rule_name="Ticker Price Positivity & Bid <= Ask",
+                category="INTEGRITY",
+                severity="CRITICAL",
+                status="PASS" if spread_failures == 0 else "FAIL",
+                failed_records_count=spread_failures,
+                message="All ticker prices > 0 and bid <= ask." if spread_failures == 0 else f"{spread_failures} tickers violate price or bid/ask bounds.",
+            ),
+        ]
+        return await DataQualityService._finalize_run_results(
+            db=db, run=run, symbol=inst_up, results=results, start_time=start_time, commit=commit
+        )
+
+    @staticmethod
     async def get_overview_metrics(db: AsyncSession, check_mode: Optional[str] = None) -> Dict[str, Any]:
         """Aggregate data quality metrics from latest run per (symbol, timeframe)."""
         base_stmt = select(DataQualityRun)

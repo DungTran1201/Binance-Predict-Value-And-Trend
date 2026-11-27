@@ -15,9 +15,15 @@ class CorruptParquetError(RuntimeError):
     """Raised when reading an existing Parquet partition fails instead of silently dropping data."""
 
 
-SILVER_KLINE_SCHEMA_VERSION = "1.1.0"
+SILVER_KLINE_SCHEMA_VERSION = "1.2.0"
 SILVER_KLINE_SCHEMA = pa.schema([
+    ("venue", pa.string()),
+    ("market_type", pa.string()),
+    ("instrument_id", pa.string()),
     ("symbol", pa.string()),
+    ("base_asset", pa.string()),
+    ("quote_asset", pa.string()),
+    ("price_type", pa.string()),
     ("timeframe", pa.string()),
     ("open_time", pa.timestamp("us")),
     ("close_time", pa.timestamp("us")),
@@ -35,9 +41,15 @@ SILVER_KLINE_SCHEMA = pa.schema([
     ("ingestion_time", pa.timestamp("us")),
 ])
 
-SILVER_TRADE_SCHEMA_VERSION = "1.0.0"
+SILVER_TRADE_SCHEMA_VERSION = "1.2.0"
 SILVER_TRADE_SCHEMA = pa.schema([
+    ("venue", pa.string()),
+    ("market_type", pa.string()),
+    ("instrument_id", pa.string()),
     ("symbol", pa.string()),
+    ("base_asset", pa.string()),
+    ("quote_asset", pa.string()),
+    ("price_type", pa.string()),
     ("agg_trade_id", pa.int64()),
     ("price", pa.float64()),
     ("quantity", pa.float64()),

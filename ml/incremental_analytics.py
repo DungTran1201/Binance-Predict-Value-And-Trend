@@ -44,10 +44,13 @@ PERIODS_PER_YEAR: Dict[str, int] = {
 
 @dataclass
 class IncrementalSymbolState:
-    """Bounded per-symbol incremental state for indicators, risk, and live ticks."""
+    """Bounded per-instrument incremental state for indicators, risk, and live ticks."""
     symbol: str
     timeframe: str = "1m"
     max_bars: int = 300
+    venue: str = "binance"
+    market_type: str = "spot"
+    instrument_id: Optional[str] = None
 
     bar_count: int = 0
     last_open_time: Optional[str] = None
@@ -88,6 +91,10 @@ class IncrementalSymbolState:
     live_vwap_vol: float = 0.0
 
     def __post_init__(self) -> None:
+        self.venue = self.venue.lower()
+        self.market_type = self.market_type.lower()
+        self.symbol = self.symbol.upper()
+        self.instrument_id = (self.instrument_id or self.symbol).upper()
         if self.closes.maxlen != self.max_bars:
             self.closes = deque(self.closes, maxlen=self.max_bars)
         if self.simple_returns.maxlen != self.max_bars:
@@ -292,6 +299,9 @@ class IncrementalSymbolState:
         vwap = (self.vwap_pv_sum / self.vwap_vol_sum) if self.vwap_vol_sum > 0 else None
 
         return {
+            "venue": self.venue,
+            "market_type": self.market_type,
+            "instrument_id": self.instrument_id,
             "symbol": self.symbol,
             "timeframe": self.timeframe,
             "bar_count": self.bar_count,
@@ -331,6 +341,9 @@ class IncrementalSymbolState:
     def to_checkpoint(self) -> Dict[str, Any]:
         """Serialize bounded rolling state to JSON-compatible dict."""
         return {
+            "venue": self.venue,
+            "market_type": self.market_type,
+            "instrument_id": self.instrument_id,
             "symbol": self.symbol,
             "timeframe": self.timeframe,
             "max_bars": self.max_bars,
@@ -372,6 +385,9 @@ class IncrementalSymbolState:
             symbol=data["symbol"],
             timeframe=data.get("timeframe", "1m"),
             max_bars=max_bars,
+            venue=data.get("venue", "binance"),
+            market_type=data.get("market_type", "spot"),
+            instrument_id=data.get("instrument_id") or data["symbol"],
             bar_count=int(data.get("bar_count", 0)),
             last_open_time=data.get("last_open_time"),
             last_close=data.get("last_close"),
@@ -404,7 +420,7 @@ class IncrementalSymbolState:
 
 
 class IncrementalAnalyticsEngine:
-    """Manages per-(symbol, timeframe) incremental state and atomic persisted checkpoints."""
+    """Manages per-(venue, market_type, instrument_id, timeframe) incremental state and checkpoints."""
 
     def __init__(
         self,
@@ -415,15 +431,31 @@ class IncrementalAnalyticsEngine:
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
         self.max_bars = max_bars
         self.strict_checkpoints = strict_checkpoints
-        self.states: Dict[Tuple[str, str], IncrementalSymbolState] = {}
+        self.states: Dict[Tuple[str, str, str, str], IncrementalSymbolState] = {}
         self.checkpoint_load_errors: int = 0
         self.last_checkpoint_error: Optional[str] = None
 
-    def get_or_create(self, symbol: str, timeframe: str = "1m") -> IncrementalSymbolState:
-        key = (symbol.upper(), timeframe.lower())
+    def get_or_create(
+        self,
+        symbol: str,
+        timeframe: str = "1m",
+        venue: str = "binance",
+        market_type: str = "spot",
+        instrument_id: Optional[str] = None,
+    ) -> IncrementalSymbolState:
+        sym_up = symbol.upper()
+        tf_low = timeframe.lower()
+        venue_low = venue.lower()
+        market_low = market_type.lower()
+        inst_up = (instrument_id or sym_up).upper()
+        key = (venue_low, market_low, inst_up, tf_low)
         if key not in self.states:
             if self.checkpoint_dir:
-                ckpt_file = self.checkpoint_dir / f"analytics_{key[0]}_{key[1]}.json"
+                ckpt_file = self.checkpoint_dir / f"analytics_{venue_low}_{market_low}_{inst_up}_{tf_low}.json"
+                if not ckpt_file.exists() and venue_low == "binance" and market_low == "spot":
+                    legacy = self.checkpoint_dir / f"analytics_{sym_up}_{tf_low}.json"
+                    if legacy.exists():
+                        ckpt_file = legacy
                 if ckpt_file.exists():
                     try:
                         data = json.loads(ckpt_file.read_text(encoding="utf-8"))
@@ -441,7 +473,14 @@ class IncrementalAnalyticsEngine:
                             pass
                         if self.strict_checkpoints:
                             raise ValueError(f"Corrupt analytics checkpoint {ckpt_file.name}: {exc}") from exc
-            self.states[key] = IncrementalSymbolState(symbol=key[0], timeframe=key[1], max_bars=self.max_bars)
+            self.states[key] = IncrementalSymbolState(
+                symbol=sym_up,
+                timeframe=tf_low,
+                max_bars=self.max_bars,
+                venue=venue_low,
+                market_type=market_low,
+                instrument_id=inst_up,
+            )
         return self.states[key]
 
     def save_checkpoints(self) -> int:
@@ -450,8 +489,8 @@ class IncrementalAnalyticsEngine:
             return 0
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         saved = 0
-        for (sym, tf), st in self.states.items():
-            target = self.checkpoint_dir / f"analytics_{sym}_{tf}.json"
+        for (venue_low, market_low, inst_up, tf_low), st in self.states.items():
+            target = self.checkpoint_dir / f"analytics_{venue_low}_{market_low}_{inst_up}_{tf_low}.json"
             tmp_path = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
             payload = json.dumps(st.to_checkpoint()).encode("utf-8")
             try:

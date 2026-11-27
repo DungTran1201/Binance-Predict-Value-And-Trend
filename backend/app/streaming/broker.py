@@ -275,7 +275,12 @@ class NatsJetStreamBroker(MessageBroker):
         subj_prefix = getattr(self, "_subject_prefix", "market")
         await _upsert_stream(
             self.stream_name,
-            [f"{subj_prefix}.aggtrade.*", f"{subj_prefix}.kline.>"],
+            [
+                f"{subj_prefix}.aggtrade.>",
+                f"{subj_prefix}.kline.>",
+                f"{subj_prefix}.markprice.>",
+                f"{subj_prefix}.ticker.>",
+            ],
             main_max_bytes,
             settings.resources.retention_bronze_days * 86400,
             dedup=dedup_ns,

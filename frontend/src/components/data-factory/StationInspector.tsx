@@ -129,7 +129,8 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
 
       case 'st_01c_coinbase_ticker': {
         const cb = findHotSource('coinbase_ws');
-        const cbData = btcLive?.coinbase_ticker;
+        const cbEntry = liveSymbols['BTC-USD'] || liveSymbols.BTCUSD || btcLive;
+        const cbData = cbEntry?.coinbase_ticker;
         const spotPrice = btcLive?.live_price;
         const crossDiff =
           cbData && spotPrice ? (((cbData.price - spotPrice) / spotPrice) * 10000.0).toFixed(1) : null;

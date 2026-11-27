@@ -81,11 +81,14 @@ class DeadLetterEvent(Base):
 
 
 class StreamCheckpoint(Base):
-    """Durable stream consumer and ingestion watermark checkpoints."""
+    """Durable multi-venue stream consumer and ingestion watermark checkpoints."""
     __tablename__ = "stream_checkpoints"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     consumer_name = Column(String(64), nullable=False)
+    venue = Column(String(32), default="binance", nullable=False)
+    market_type = Column(String(32), default="spot", nullable=False)
+    instrument_id = Column(String(32), default="", nullable=False)
     subject = Column(String(128), nullable=False)
     symbol = Column(String(32), nullable=False)
     stream_type = Column(String(32), nullable=False)
@@ -98,6 +101,30 @@ class StreamCheckpoint(Base):
     updated_at = Column(DateTime, default=_utc_now_naive, onupdate=_utc_now_naive, nullable=False)
 
     __table_args__ = (
-        UniqueConstraint("consumer_name", "symbol", "stream_type", name="uq_stream_checkpoint"),
+        UniqueConstraint(
+            "consumer_name",
+            "venue",
+            "market_type",
+            "instrument_id",
+            "stream_type",
+            name="uq_stream_checkpoint_v2",
+        ),
+    )
+
+
+class ProcessedEvent(Base):
+    """Persistent SQL deduplication ledger surviving consumer restarts."""
+    __tablename__ = "processed_events"
+
+    event_id = Column(String(160), primary_key=True)
+    venue = Column(String(32), nullable=False)
+    market_type = Column(String(32), nullable=False)
+    instrument_id = Column(String(32), nullable=False)
+    event_type = Column(String(32), nullable=False)
+    batch_id = Column(String(36), nullable=True)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("ix_processed_events_scope", "venue", "market_type", "instrument_id"),
     )
 

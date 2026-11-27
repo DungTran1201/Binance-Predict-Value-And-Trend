@@ -12,6 +12,7 @@ import math
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from backend.app.models.data_quality import DataQualityResult
+from backend.app.schemas.events import infer_base_quote
 
 
 @dataclass(frozen=True)
@@ -347,6 +348,98 @@ class FreshnessSlaRule:
         )
 
 
+class SourceProvenanceRule:
+    """DQ-PRV-01: Verify venue, market_type, instrument_id, and price_type provenance."""
+
+    rule_id = "DQ-PRV-01"
+
+    def evaluate(self, ctx: KlineDQContext) -> DataQualityResult:
+        failures = 0
+        samples: List[Dict[str, Any]] = []
+        valid_markets = {"spot", "perpetual_futures", "futures", "index"}
+        for k in ctx.klines:
+            venue = getattr(k, "venue", None)
+            market_type = getattr(k, "market_type", None)
+            instrument_id = getattr(k, "instrument_id", None)
+            price_type = getattr(k, "price_type", None)
+            if not venue or not instrument_id or market_type not in valid_markets or not price_type:
+                failures += 1
+                if len(samples) < 3:
+                    samples.append({
+                        "open_time": k.open_time.isoformat() if k.open_time else None,
+                        "venue": venue,
+                        "market_type": market_type,
+                        "instrument_id": instrument_id,
+                    })
+        return _make_result(
+            run_id=ctx.run_id,
+            rule_id=self.rule_id,
+            rule_name="Multi-Venue Source & Instrument Provenance",
+            category="PROVENANCE",
+            severity="ERROR",
+            failures=failures,
+            pass_msg="All records carry valid venue, market_type, instrument_id, and price_type.",
+            fail_msg=f"{failures} records lack valid source/instrument provenance.",
+            samples=samples,
+        )
+
+
+class QuoteCurrencyConsistencyRule:
+    """DQ-CUR-01: Prevent USD vs USDT quote currency conflation."""
+
+    rule_id = "DQ-CUR-01"
+
+    def evaluate(self, ctx: KlineDQContext) -> DataQualityResult:
+        failures = 0
+        samples: List[Dict[str, Any]] = []
+        for k in ctx.klines:
+            inst = getattr(k, "instrument_id", None) or k.symbol
+            quote = getattr(k, "quote_asset", None)
+            _, inferred_quote = infer_base_quote(inst)
+            if quote and inferred_quote != "UNKNOWN" and quote.upper() != inferred_quote:
+                failures += 1
+                if len(samples) < 3:
+                    samples.append({"instrument_id": inst, "quote_asset": quote, "expected": inferred_quote})
+        return _make_result(
+            run_id=ctx.run_id,
+            rule_id=self.rule_id,
+            rule_name="Quote Currency Consistency (USD vs USDT Isolation)",
+            category="INTEGRITY",
+            severity="CRITICAL",
+            failures=failures,
+            pass_msg="All records maintain consistent quote currency semantics.",
+            fail_msg=f"{failures} records exhibit quote currency mismatch (USD/USDT conflation).",
+            samples=samples,
+        )
+
+
+class FinancialPriceValidityRule:
+    """DQ-FIN-01: Verify strictly positive finite OHLC prices."""
+
+    rule_id = "DQ-FIN-01"
+
+    def evaluate(self, ctx: KlineDQContext) -> DataQualityResult:
+        failures = 0
+        samples: List[Dict[str, Any]] = []
+        for k in ctx.klines:
+            vals = (k.open, k.high, k.low, k.close)
+            if any(v is None or not math.isfinite(v) or v <= 0.0 for v in vals):
+                failures += 1
+                if len(samples) < 3:
+                    samples.append({"open_time": k.open_time.isoformat() if k.open_time else None})
+        return _make_result(
+            run_id=ctx.run_id,
+            rule_id=self.rule_id,
+            rule_name="Financial Price Positivity & Finiteness",
+            category="INTEGRITY",
+            severity="CRITICAL",
+            failures=failures,
+            pass_msg="All OHLC prices are strictly positive and finite.",
+            fail_msg=f"{failures} candles contain non-positive or non-finite prices.",
+            samples=samples,
+        )
+
+
 DEFAULT_KLINE_RULES: Tuple[KlineQualityRule, ...] = (
     SchemaAdherenceRule(),
     NonNullRule(),
@@ -358,6 +451,9 @@ DEFAULT_KLINE_RULES: Tuple[KlineQualityRule, ...] = (
     TemporalValidityRule(),
     PriceSpikeAnomalyRule(),
     FreshnessSlaRule(),
+    SourceProvenanceRule(),
+    QuoteCurrencyConsistencyRule(),
+    FinancialPriceValidityRule(),
 )
 
 

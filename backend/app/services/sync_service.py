@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.core.config import settings
 from backend.app.core.logging import get_logger, PerformanceLogger
 from backend.app.models.market import Kline, Symbol, SyncCheckpoint
+from backend.app.schemas.events import infer_base_quote
 from backend.app.storage.medallion import (
     SILVER_KLINE_SCHEMA,
     SILVER_KLINE_SCHEMA_VERSION,
@@ -235,6 +236,10 @@ class BinanceSyncService:
 
         symbol = klines_data[0]["symbol"].upper()
         timeframe = klines_data[0]["timeframe"].lower()
+        venue = str(klines_data[0].get("venue") or "binance").lower()
+        market_type = str(klines_data[0].get("market_type") or "spot").lower()
+        instrument_id = str(klines_data[0].get("instrument_id") or symbol).upper()
+        base_def, quote_def = infer_base_quote(instrument_id)
 
         dedup_batch: Dict[datetime, Dict[str, Any]] = {}
         for raw_item in klines_data:
@@ -262,7 +267,9 @@ class BinanceSyncService:
                 Kline.is_closed,
             ).where(
                 and_(
-                    Kline.symbol == symbol,
+                    Kline.venue == venue,
+                    Kline.market_type == market_type,
+                    Kline.instrument_id == instrument_id,
                     Kline.timeframe == timeframe,
                     Kline.open_time.in_(chunk_ots),
                 )
@@ -281,45 +288,37 @@ class BinanceSyncService:
 
         for ot in open_times:
             incoming = dedup_batch[ot]
+            row_payload = {
+                "venue": str(incoming.get("venue") or venue).lower(),
+                "market_type": str(incoming.get("market_type") or market_type).lower(),
+                "instrument_id": str(incoming.get("instrument_id") or instrument_id).upper(),
+                "symbol": symbol,
+                "base_asset": str(incoming.get("base_asset") or base_def).upper(),
+                "quote_asset": str(incoming.get("quote_asset") or quote_def).upper(),
+                "price_type": str(incoming.get("price_type") or "ohlcv_close").lower(),
+                "timeframe": timeframe,
+                "open_time": incoming["open_time"],
+                "close_time": incoming["close_time"],
+                "open": float(incoming["open"]),
+                "high": float(incoming["high"]),
+                "low": float(incoming["low"]),
+                "close": float(incoming["close"]),
+                "volume": float(incoming["volume"]),
+                "quote_asset_volume": incoming.get("quote_asset_volume"),
+                "number_of_trades": incoming.get("number_of_trades"),
+                "taker_buy_base_asset_volume": incoming.get("taker_buy_base_asset_volume"),
+                "taker_buy_quote_asset_volume": incoming.get("taker_buy_quote_asset_volume"),
+                "is_closed": bool(incoming.get("is_closed", True)),
+            }
             existing = existing_map.get(ot)
             if existing is None:
                 inserted_count += 1
-                to_upsert.append({
-                    "symbol": symbol,
-                    "timeframe": timeframe,
-                    "open_time": incoming["open_time"],
-                    "close_time": incoming["close_time"],
-                    "open": float(incoming["open"]),
-                    "high": float(incoming["high"]),
-                    "low": float(incoming["low"]),
-                    "close": float(incoming["close"]),
-                    "volume": float(incoming["volume"]),
-                    "quote_asset_volume": incoming.get("quote_asset_volume"),
-                    "number_of_trades": incoming.get("number_of_trades"),
-                    "taker_buy_base_asset_volume": incoming.get("taker_buy_base_asset_volume"),
-                    "taker_buy_quote_asset_volume": incoming.get("taker_buy_quote_asset_volume"),
-                    "is_closed": bool(incoming.get("is_closed", True)),
-                })
+                to_upsert.append(row_payload)
             else:
                 winner = merge_kline_records(existing, incoming, force_reconcile=force_reconcile)
                 if winner is incoming:
                     updated_count += 1
-                    to_upsert.append({
-                        "symbol": symbol,
-                        "timeframe": timeframe,
-                        "open_time": incoming["open_time"],
-                        "close_time": incoming["close_time"],
-                        "open": float(incoming["open"]),
-                        "high": float(incoming["high"]),
-                        "low": float(incoming["low"]),
-                        "close": float(incoming["close"]),
-                        "volume": float(incoming["volume"]),
-                        "quote_asset_volume": incoming.get("quote_asset_volume"),
-                        "number_of_trades": incoming.get("number_of_trades"),
-                        "taker_buy_base_asset_volume": incoming.get("taker_buy_base_asset_volume"),
-                        "taker_buy_quote_asset_volume": incoming.get("taker_buy_quote_asset_volume"),
-                        "is_closed": bool(incoming.get("is_closed", True)),
-                    })
+                    to_upsert.append(row_payload)
 
         if not to_upsert:
             return 0, 0
@@ -347,12 +346,12 @@ class BinanceSyncService:
                 }
                 if force_reconcile:
                     stmt = ins.on_conflict_do_update(
-                        index_elements=["symbol", "timeframe", "open_time"],
+                        index_elements=["venue", "market_type", "instrument_id", "timeframe", "open_time"],
                         set_=update_cols,
                     )
                 else:
                     stmt = ins.on_conflict_do_update(
-                        index_elements=["symbol", "timeframe", "open_time"],
+                        index_elements=["venue", "market_type", "instrument_id", "timeframe", "open_time"],
                         set_=update_cols,
                         where=(Kline.is_closed == False) & (  # noqa: E712
                             (excl.is_closed == True)  # noqa: E712
@@ -378,12 +377,12 @@ class BinanceSyncService:
                 }
                 if force_reconcile:
                     stmt = ins.on_conflict_do_update(
-                        index_elements=["symbol", "timeframe", "open_time"],
+                        index_elements=["venue", "market_type", "instrument_id", "timeframe", "open_time"],
                         set_=update_cols,
                     )
                 else:
                     stmt = ins.on_conflict_do_update(
-                        index_elements=["symbol", "timeframe", "open_time"],
+                        index_elements=["venue", "market_type", "instrument_id", "timeframe", "open_time"],
                         set_=update_cols,
                         where=(Kline.is_closed == False) & (  # noqa: E712
                             (excl.is_closed == True)  # noqa: E712
@@ -424,7 +423,9 @@ class BinanceSyncService:
 
         stmt = select(SyncCheckpoint).where(
             and_(
-                SyncCheckpoint.symbol == symbol,
+                SyncCheckpoint.venue == "binance",
+                SyncCheckpoint.market_type == "spot",
+                SyncCheckpoint.instrument_id == symbol,
                 SyncCheckpoint.timeframe == tf_norm,
             )
         )
@@ -468,6 +469,9 @@ class BinanceSyncService:
 
         if not checkpoint:
             checkpoint = SyncCheckpoint(
+                venue="binance",
+                market_type="spot",
+                instrument_id=symbol,
                 symbol=symbol,
                 timeframe=tf_norm,
                 first_open_time=min_open,
@@ -535,14 +539,17 @@ class BinanceSyncService:
             for row in raw_batch
         ]
 
-        # Resolve active Silver manifest keys per dt so read-merge sees only committed objects
+        # Resolve active Silver manifest keys per dt so read-merge sees only committed objects present on disk
         active_by_dt: Dict[str, List[str]] = {}
         for item in parsed:
             dt_key = item["open_time"].strftime("%Y-%m-%d")
             if dt_key not in active_by_dt:
-                active_by_dt[dt_key] = await self.medallion.get_active_manifest_keys(
+                manifest_keys = await self.medallion.get_active_manifest_keys(
                     db, "silver_klines", symbol=symbol, timeframe=timeframe, dt_key=dt_key
                 )
+                existing_manifest = [k for k in manifest_keys if self.medallion.backend.exists(k)]
+                if existing_manifest:
+                    active_by_dt[dt_key] = existing_manifest
 
         def _write():
             b_res = self.medallion.write_bronze_batch(f"rest_klines_{timeframe}", symbol, bronze_rows)
@@ -551,7 +558,7 @@ class BinanceSyncService:
                 timeframe,
                 parsed,
                 cleanup_replaced=cleanup_replaced,
-                source_keys_override=active_by_dt if any(active_by_dt.values()) else None,
+                source_keys_override=active_by_dt or None,
             )
             return b_res, s_res
 
@@ -818,16 +825,31 @@ class BinanceSyncService:
         self,
         symbol: str,
         dt_key: Optional[str] = None,
+        venue: str = "binance",
+        market_type: str = "spot",
+        instrument_id: Optional[str] = None,
     ) -> List[Tuple[int, int]]:
         """Scan Silver agg_trades Parquet partitions for missing agg_trade_id ranges."""
         symbol_up = symbol.upper()
-        prefix = f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades"
-        if dt_key:
-            prefix = f"{prefix}/dt={dt_key}/symbol={symbol_up}"
-        keys = [
-            k for k in self.medallion.backend.list_keys(prefix=prefix, suffix=".parquet")
-            if f"/symbol={symbol_up}/" in k
+        venue_low = venue.strip().lower()
+        market_low = market_type.strip().lower()
+        inst_up = (instrument_id or symbol_up).strip().upper()
+        prefixes = [
+            f"{settings.storage.silver_subdir}/venue={venue_low}/market={market_low}/event_type=agg_trades"
         ]
+        if venue_low == "binance" and market_low == "spot":
+            prefixes.append(f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades")
+        keys: List[str] = []
+        for base_prefix in prefixes:
+            target = base_prefix
+            if dt_key:
+                part_seg = "instrument" if "/venue=" in base_prefix else "symbol"
+                part_val = inst_up if "/venue=" in base_prefix else symbol_up
+                target = f"{base_prefix}/dt={dt_key}/{part_seg}={part_val}"
+            for k in self.medallion.backend.list_keys(prefix=target, suffix=".parquet"):
+                if f"/instrument={inst_up}/" in k or f"/symbol={symbol_up}/" in k:
+                    keys.append(k)
+        keys = list(dict.fromkeys(keys))
         if not keys:
             return []
 

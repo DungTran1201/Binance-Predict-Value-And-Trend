@@ -731,7 +731,7 @@ The WebSocket endpoint streams real-time market updates through a coalescing rin
 Every subsystem is validated by automated regression test suites, type checking, and benchmarks:
 
 ### 1. Backend Pytest Suite
-The backend test suite covers API response contracts, empty-candle edge cases, NATS JetStream integration, 10 DQ rules, incremental analytics parity, two-phase deduplication, DuckDB Star Schema warehouse, SQL durable workflows, and decoupled serving bridges:
+The backend test suite covers API response contracts, empty-candle edge cases, multi-venue canonical identity/isolation, NATS JetStream integration, 13 DQ rules (including provenance, USD/USDT quote consistency, and financial validity), incremental analytics parity, persistent SQL deduplication, DLQ replay, DuckDB Star Schema warehouse, SQL durable workflows, and decoupled serving bridges:
 ```powershell
 $env:PYTHONPATH = "."
 $env:APP_ENV = "testing"
@@ -739,7 +739,7 @@ $env:APP_ENV = "testing"
 ```
 **Verified Execution Result:**
 ```
-============================== 77 passed, 1 skipped in 12.87s ==============================
+====================== 86 passed, 1 deselected in 16.48s ======================
 ```
 
 ### 2. Frontend Unit Tests & Production Build
@@ -750,8 +750,8 @@ npm run build
 cd ..
 ```
 **Verified Execution Result:**
-- `npm test`: `5 passed, 0 failed in 108ms` (formatter formatting, currency, relative time).
-- `tsc && vite build`: `✓ 1606 modules transformed. Built in 3.40s` with zero TypeScript errors.
+- `npm test`: `5 passed, 0 failed in 104ms` (formatter formatting, currency, relative time).
+- `tsc && vite build`: `✓ 1608 modules transformed. Built in 2.59s` with zero TypeScript errors.
 
 ### 3. Continuous Integration Matrix (`.github/workflows/ci.yml`)
 The GitHub Actions workflow validates every commit across:

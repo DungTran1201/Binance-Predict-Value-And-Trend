@@ -51,11 +51,11 @@ CATALOG_DEFINITIONS: List[Dict[str, Any]] = [
         "dataset_name": "Bronze Raw Market Events",
         "layer": "BRONZE",
         "data_type": "JSONL_ZSTD",
-        "source": "binance_ws_rest",
-        "partition_spec": "source=binance/stream={stream}/dt={YYYY-MM-DD}/symbol={SYMBOL}",
+        "source": "multi_venue_ws_rest",
+        "partition_spec": "venue={venue}/market={market_type}/stream={stream}/dt={YYYY-MM-DD}/instrument={INSTRUMENT}",
         "storage_location": "data/bronze",
         "retention_policy": "Age & byte cap per runtime profile",
-        "version": "1.0.0",
+        "version": "1.2.0",
         "description": "Immutable compressed JSONL micro-batches preserving original source payloads and ingestion metadata.",
         "schema": [
             {"name": "schema_version", "type": "STRING", "nullable": False, "description": "Canonical schema version"},
@@ -94,10 +94,10 @@ CATALOG_DEFINITIONS: List[Dict[str, Any]] = [
         "layer": "SILVER",
         "data_type": "PARQUET",
         "source": "bronze_market_events",
-        "partition_spec": "event_type=agg_trades/dt={YYYY-MM-DD}/symbol={SYMBOL}",
-        "storage_location": "data/silver/source=binance/event_type=agg_trades",
+        "partition_spec": "venue={venue}/market={market_type}/event_type=agg_trades/dt={YYYY-MM-DD}/instrument={INSTRUMENT}",
+        "storage_location": "data/silver",
         "retention_policy": "Age & byte cap per runtime profile",
-        "version": "1.0.0",
+        "version": "1.2.0",
         "description": "Micro-batched, compacted aggregate trade tick Parquet partitions (never stored row-by-row in SQL).",
         "schema": [
             {"name": "symbol", "type": "STRING", "nullable": False, "description": "Trading pair symbol"},
@@ -180,8 +180,22 @@ class GovernanceService:
         kline_count = int(await db.scalar(select(func.count(Kline.id))) or 0)
         fc_count = int(await db.scalar(select(func.count(ForecastRecord.id))) or 0)
         bronze_stat = storage.stat_prefix(settings.storage.bronze_subdir)
-        silver_kline_stat = storage.stat_prefix(f"{settings.storage.silver_subdir}/source=binance/event_type=klines")
-        silver_trade_stat = storage.stat_prefix(f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades")
+        all_silver_keys = storage.list_keys(settings.storage.silver_subdir, ".parquet")
+
+        def _stat_silver(event_type: str) -> tuple[Dict[str, int], List[str]]:
+            matched = [k for k in all_silver_keys if f"/event_type={event_type}/" in k.replace("\\", "/")]
+            total_bytes = 0
+            for k in matched:
+                try:
+                    lp = storage.local_path(k)
+                    if lp is not None and lp.exists():
+                        total_bytes += lp.stat().st_size
+                except Exception:
+                    pass
+            return {"file_count": len(matched), "total_bytes": total_bytes}, matched
+
+        silver_kline_stat, _ = _stat_silver("klines")
+        silver_trade_stat, silver_trade_keys = _stat_silver("agg_trades")
         gold_mart_stat = storage.stat_prefix(f"{settings.storage.gold_subdir}/dataset=analytics_marts")
         gold_feat_stat = storage.stat_prefix(f"{settings.storage.gold_subdir}/dataset=feature_sets")
 
@@ -190,7 +204,7 @@ class GovernanceService:
             try:
                 import pyarrow.parquet as pq
                 import io
-                for k in storage.list_keys(f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades", ".parquet")[-20:]:
+                for k in silver_trade_keys[-20:]:
                     silver_trade_rows += pq.read_metadata(io.BytesIO(storage.read_bytes(k))).num_rows
             except Exception:
                 pass

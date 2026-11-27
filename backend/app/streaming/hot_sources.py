@@ -344,6 +344,11 @@ class CoinbaseTickerHotSource(BaseWebSocketHotSource):
     ) -> Optional[CanonicalMarketEvent]:
         return normalize_coinbase_ticker(raw_dict, ingestion_time=ingestion_time)
 
+    def stats(self) -> Dict[str, Any]:
+        payload = super().stats()
+        payload["symbols"] = [symbol_to_coinbase_product(s) for s in self.symbols]
+        return payload
+
 
 class HotSourceRegistry:
     """Registry coordinating lifecycle and telemetry across pluggable hot sources."""

@@ -83,7 +83,7 @@ def test_medallion_bronze_silver_gold_duckdb_roundtrip(tmp_path: Path):
                 for j in range(5)
             ],
         )
-    trade_files = store.list_keys("silver/source=binance/event_type=agg_trades", ".parquet")
+    trade_files = store.list_keys("silver/venue=binance/market=spot/event_type=agg_trades", ".parquet")
     assert len(trade_files) == 1
     assert "compacted-" in trade_files[0]
 

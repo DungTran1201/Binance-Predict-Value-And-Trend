@@ -63,7 +63,8 @@ function buildLivePackageSnapshot(
   }
 
   if (conn.fromId === 'st_01c_coinbase_ticker') {
-    const cb = live.coinbase_ticker;
+    const cbEntry = liveSymbols['BTC-USD'] || liveSymbols.BTCUSD || live;
+    const cb = cbEntry.coinbase_ticker;
     return {
       packageId,
       conveyorName: conn.conveyorName || 'Cross-Venue Ticker Conveyor',
@@ -73,7 +74,7 @@ function buildLivePackageSnapshot(
       color: conn.color,
       payloadType: 'CanonicalExchangeTickerEvent',
       sourceLabel: 'COINBASE',
-      symbol,
+      symbol: cb?.instrument_id || 'BTC-USD',
       timestamp: cb?.event_time || nowIso,
       summary: cb
         ? `${cb.product_id} $${cb.price.toLocaleString()} • Spread ${cb.spread_bps?.toFixed(2) ?? '—'} bps`

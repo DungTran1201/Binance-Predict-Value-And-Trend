@@ -22,7 +22,7 @@ from backend.app.core.metrics import (
     PROCESSING_FAILURES,
     PROCESSING_LATENCY,
 )
-from backend.app.models.governance import DeadLetterEvent, StreamCheckpoint
+from backend.app.models.governance import DeadLetterEvent, ProcessedEvent, StreamCheckpoint
 from backend.app.models.lake import BatchLedger
 from backend.app.models.market import Kline, Symbol, SyncCheckpoint
 from backend.app.schemas.events import (
@@ -30,12 +30,14 @@ from backend.app.schemas.events import (
     CanonicalExchangeTickerEvent,
     CanonicalKlineEvent,
     CanonicalMarkPriceEvent,
+    infer_base_quote,
 )
 from backend.app.services.data_quality_service import DataQualityService
 from backend.app.services.governance_service import GovernanceService
 from backend.app.storage import get_data_root
 from backend.app.storage.medallion import MedallionStorageManager
 from backend.app.streaming.broker import BrokerMessage, MessageBroker, PullSubscription
+from backend.app.streaming.normalizer import subject_for_event
 from backend.app.streaming.telemetry import PipelineTelemetryTracker
 from backend.app.streaming.ws_hub import WSBroadcastHub
 from ml.incremental_analytics import IncrementalAnalyticsEngine
@@ -113,13 +115,15 @@ class MedallionStreamConsumer:
         self._task: Optional[asyncio.Task] = None
         self._flush_lock = asyncio.Lock()
 
-        # Bounded micro-batch buffers (holds parsed dicts + pending BrokerMessages to ACK after flush)
-        self._bronze_buf: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
-        self._silver_trades_buf: Dict[str, List[Dict[str, Any]]] = {}
-        self._silver_klines_buf: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
+        # Bounded multi-venue micro-batch buffers keyed by (..., venue, market_type, instrument_id, symbol)
+        self._bronze_buf: Dict[tuple[str, str, str, str, str], List[Dict[str, Any]]] = {}
+        self._silver_trades_buf: Dict[tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+        self._silver_klines_buf: Dict[tuple[str, str, str, str, str], List[Dict[str, Any]]] = {}
+        self._ticker_dq_buf: Dict[tuple[str, str], List[Dict[str, Any]]] = {}
         self._pending_ack_msgs: List[BrokerMessage] = []
         self._batch_seen_ids: set[str] = set()
         self._staged_event_ids: List[str] = []
+        self._staged_events_meta: List[Dict[str, str]] = []
         self._staged_closed_klines: List[CanonicalKlineEvent] = []
         self._buffer_bytes = 0
         self._last_flush_ts = time.monotonic()
@@ -346,13 +350,24 @@ class MedallionStreamConsumer:
         self.last_batch_state = "PREPARED"
         self._batch_seen_ids.add(evt.event_id)
         self._staged_event_ids.append(evt.event_id)
+        evt_venue = evt.venue
+        evt_market = evt.market_type
+        evt_inst = evt.instrument_id or evt.symbol
+        self._staged_events_meta.append({
+            "event_id": evt.event_id,
+            "venue": evt_venue,
+            "market_type": evt_market,
+            "instrument_id": evt_inst,
+            "event_type": evt.event_type,
+        })
         self.consumed_count += 1
         EVENTS_CONSUMED.labels(consumer=self.durable_name, symbol=evt.symbol).inc()
 
-        # Attach broker stream_seq for monotonic StreamCheckpoint accounting
+        # Attach broker stream_seq & canonical subject for monotonic StreamCheckpoint accounting
         staged_raw = dict(raw_obj)
         staged_raw["_stream_seq"] = msg.stream_seq
-        self._bronze_buf.setdefault((evt.event_type, evt.symbol), []).append(staged_raw)
+        staged_raw["_subject"] = subject_for_event(evt)
+        self._bronze_buf.setdefault((evt.event_type, evt_venue, evt_market, evt_inst, evt.symbol), []).append(staged_raw)
         self._buffer_bytes += len(msg.payload)
         self._pending_ack_msgs.append(msg)
 
@@ -364,11 +379,13 @@ class MedallionStreamConsumer:
         freshness_sec = max(0.0, (now_naive - evt.event_time).total_seconds())
         DATA_FRESHNESS_SECONDS.labels(symbol=evt.symbol, stream=evt.event_type).set(freshness_sec)
 
-        # Update real-time incremental analytics state & Silver buffers
+        # Update real-time incremental analytics state & Silver buffers (isolated by venue/market/instrument)
         t_ana0 = time.perf_counter()
         if isinstance(evt, CanonicalAggTradeEvent):
-            self._silver_trades_buf.setdefault(evt.symbol, []).append(evt.model_dump())
-            state = self.analytics_engine.get_or_create(evt.symbol, "1m")
+            self._silver_trades_buf.setdefault((evt_venue, evt_market, evt_inst, evt.symbol), []).append(evt.model_dump())
+            state = self.analytics_engine.get_or_create(
+                evt.symbol, "1m", venue=evt_venue, market_type=evt_market, instrument_id=evt_inst
+            )
             trade_snap = state.update_trade(
                 evt.price,
                 evt.quantity,
@@ -376,8 +393,11 @@ class MedallionStreamConsumer:
                 agg_trade_id=evt.agg_trade_id,
             )
             if self.ws_hub:
-                self.ws_hub.publish_symbol_update(evt.symbol, {
+                self.ws_hub.publish_symbol_update(evt_inst, {
                     "symbol": evt.symbol,
+                    "venue": evt_venue,
+                    "market_type": evt_market,
+                    "instrument_id": evt_inst,
                     "live_price": trade_snap["live_price"],
                     "live_trade_qty": trade_snap["live_trade_qty"],
                     "live_trade_time": trade_snap["live_trade_time"],
@@ -385,9 +405,13 @@ class MedallionStreamConsumer:
                     "live_vwap": trade_snap["live_vwap"],
                 })
         elif isinstance(evt, CanonicalKlineEvent):
-            state = self.analytics_engine.get_or_create(evt.symbol, evt.timeframe)
+            state = self.analytics_engine.get_or_create(
+                evt.symbol, evt.timeframe, venue=evt_venue, market_type=evt_market, instrument_id=evt_inst
+            )
             if evt.is_closed:
-                self._silver_klines_buf.setdefault((evt.symbol, evt.timeframe), []).append(evt.model_dump())
+                self._silver_klines_buf.setdefault(
+                    (evt_venue, evt_market, evt_inst, evt.symbol, evt.timeframe), []
+                ).append(evt.model_dump())
                 snap = state.update_closed_bar(
                     open_time=evt.open_time,
                     open_price=evt.open,
@@ -402,8 +426,11 @@ class MedallionStreamConsumer:
                 snap = state.snapshot()
 
             if self.ws_hub:
-                self.ws_hub.publish_symbol_update(evt.symbol, {
+                self.ws_hub.publish_symbol_update(evt_inst, {
                     "symbol": evt.symbol,
+                    "venue": evt_venue,
+                    "market_type": evt_market,
+                    "instrument_id": evt_inst,
                     "live_price": evt.close,
                     "kline_1m": {
                         "open_time": evt.open_time.isoformat(),
@@ -422,6 +449,11 @@ class MedallionStreamConsumer:
                     "symbol": evt.symbol,
                     "futures_mark": {
                         "source": evt.source,
+                        "venue": evt_venue,
+                        "market_type": evt_market,
+                        "instrument_id": evt_inst,
+                        "quote_asset": evt.quote_asset,
+                        "price_type": evt.price_type,
                         "mark_price": evt.mark_price,
                         "index_price": evt.index_price,
                         "funding_rate": evt.funding_rate,
@@ -431,13 +463,18 @@ class MedallionStreamConsumer:
                     },
                 })
         elif isinstance(evt, CanonicalExchangeTickerEvent):
+            self._ticker_dq_buf.setdefault((evt_venue, evt_inst), []).append(evt.model_dump())
             if self.ws_hub:
-                self.ws_hub.publish_symbol_update(evt.symbol, {
+                self.ws_hub.publish_symbol_update(evt_inst, {
                     "symbol": evt.symbol,
                     "coinbase_ticker": {
                         "source": evt.source,
-                        "venue": evt.venue,
+                        "venue": evt_venue,
+                        "market_type": evt_market,
+                        "instrument_id": evt_inst,
                         "product_id": evt.product_id,
+                        "quote_asset": evt.quote_asset,
+                        "price_type": evt.price_type,
                         "price": evt.price,
                         "best_bid": evt.best_bid,
                         "best_ask": evt.best_ask,
@@ -485,16 +522,20 @@ class MedallionStreamConsumer:
             bronze_snap = self._bronze_buf
             silver_trades_snap = self._silver_trades_buf
             silver_klines_snap = self._silver_klines_buf
+            ticker_dq_snap = self._ticker_dq_buf
             ack_msgs = self._pending_ack_msgs
             staged_event_ids = self._staged_event_ids
+            staged_events_meta = self._staged_events_meta
             closed_klines_snap = self._staged_closed_klines
 
             self._bronze_buf = {}
             self._silver_trades_buf = {}
             self._silver_klines_buf = {}
+            self._ticker_dq_buf = {}
             self._pending_ack_msgs = []
             self._batch_seen_ids = set()
             self._staged_event_ids = []
+            self._staged_events_meta = []
             self._staged_closed_klines = []
             self._buffer_bytes = 0
             self._last_flush_ts = time.monotonic()
@@ -508,28 +549,58 @@ class MedallionStreamConsumer:
             total_bronze = 0
             total_silver_trades = 0
             total_silver_klines = 0
+            newly_written_files: List[str] = []
+            superseded_files: List[str] = []
             sql_committed = False
 
             try:
-                # 1. Write Bronze + Silver Parquet + atomic analytics checkpoints off event loop
+                # 1. Write NEW Bronze + Silver Parquet files (deferring deletion of old Silver files until SQL commit!)
                 def _write_files():
                     nonlocal total_bronze, total_silver_trades, total_silver_klines
-                    for (stream_type, symbol), rows in bronze_snap.items():
-                        clean_rows = [{k: v for k, v in r.items() if k != "_stream_seq"} for r in rows]
-                        res = self.medallion.write_bronze_batch(stream_type, symbol, clean_rows)
+                    for (stream_type, venue, market_type, inst_id, symbol), rows in bronze_snap.items():
+                        clean_rows = [{k: v for k, v in r.items() if k not in {"_stream_seq", "_subject"}} for r in rows]
+                        res = self.medallion.write_bronze_batch(
+                            stream_type,
+                            symbol,
+                            clean_rows,
+                            venue=venue,
+                            market_type=market_type,
+                            instrument_id=inst_id,
+                        )
+                        if res.get("key"):
+                            newly_written_files.append(res["key"])
                         total_bronze += res["records"]
-                    for symbol, rows in silver_trades_snap.items():
-                        res = self.medallion.write_silver_trades(symbol, rows)
+                    for (venue, market_type, inst_id, symbol), rows in silver_trades_snap.items():
+                        res = self.medallion.write_silver_trades(
+                            symbol,
+                            rows,
+                            venue=venue,
+                            market_type=market_type,
+                            instrument_id=inst_id,
+                            defer_cleanup=True,
+                        )
+                        newly_written_files.extend(res.get("files", []))
+                        superseded_files.extend(res.get("superseded_keys", []))
                         total_silver_trades += res["records"]
-                    for (symbol, tf), rows in silver_klines_snap.items():
-                        res = self.medallion.write_silver_klines(symbol, tf, rows)
+                    for (venue, market_type, inst_id, symbol, tf), rows in silver_klines_snap.items():
+                        res = self.medallion.write_silver_klines(
+                            symbol,
+                            tf,
+                            rows,
+                            venue=venue,
+                            market_type=market_type,
+                            instrument_id=inst_id,
+                            defer_cleanup=True,
+                        )
+                        newly_written_files.extend(res.get("files", []))
+                        superseded_files.extend(res.get("superseded_keys", []))
                         total_silver_klines += res["records"]
                     self.analytics_engine.save_checkpoints()
 
                 await asyncio.to_thread(_write_files)
                 self.last_batch_state = "FILES_WRITTEN"
 
-                # 2. Single atomic SQL transaction: Klines (open->closed promotion) + DQ (commit=False) + Lineage + BatchLedger + StreamCheckpoint
+                # 2. Single atomic SQL transaction: Persistent Dedup + Klines + DQ + Lineage + BatchLedger + StreamCheckpoint
                 async with self._session_factory() as db:
                     now = datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -537,14 +608,30 @@ class MedallionStreamConsumer:
                         await db.execute(select(BatchLedger).where(BatchLedger.idempotency_key == idempotency_key))
                     ).scalar_one_or_none()
 
+                    # Persistent deduplication lookup across consumer restarts
+                    already_processed_ids: set[str] = set()
+                    if staged_event_ids:
+                        for i in range(0, len(staged_event_ids), 400):
+                            chunk_ids = staged_event_ids[i:i + 400]
+                            pe_rows = (
+                                await db.execute(
+                                    select(ProcessedEvent.event_id).where(ProcessedEvent.event_id.in_(chunk_ids))
+                                )
+                            ).scalars().all()
+                            already_processed_ids.update(pe_rows)
+
+                    batch_id = existing_ledger.batch_id if existing_ledger else str(uuid.uuid4())
                     if existing_ledger is None:
+                        first_trade_k = next(iter(silver_trades_snap.keys()), None)
+                        first_kline_k = next(iter(silver_klines_snap.keys()), None)
+                        ledger_sym = first_trade_k[3] if first_trade_k else (first_kline_k[3] if first_kline_k else None)
+                        ledger_tf = first_kline_k[4] if first_kline_k else "1m"
                         ledger_entry = BatchLedger(
-                            batch_id=str(uuid.uuid4()),
+                            batch_id=batch_id,
                             batch_type="STREAM_MICROBATCH",
                             producer_name=self.durable_name,
-                            symbol=next(iter(silver_trades_snap.keys()), None)
-                            or (next(iter(silver_klines_snap.keys()))[0] if silver_klines_snap else None),
-                            timeframe=next(iter(silver_klines_snap.keys()))[1] if silver_klines_snap else "1m",
+                            symbol=ledger_sym,
+                            timeframe=ledger_tf,
                             idempotency_key=idempotency_key,
                             status="COMMITTED",
                             nats_seq_start=min_seq,
@@ -552,14 +639,32 @@ class MedallionStreamConsumer:
                             records_received=len(ack_msgs),
                             records_written=len(staged_event_ids),
                             records_rejected=0,
-                            staged_keys_json=json.dumps(staged_event_ids[:100]),
+                            staged_keys_json=json.dumps(newly_written_files[:50]),
                             created_at=now,
                             committed_at=now,
                         )
                         db.add(ledger_entry)
 
-                    for (symbol, tf), rows in silver_klines_snap.items():
-                        await self._upsert_closed_klines_sql(db, symbol, tf, rows, now)
+                    seen_new_pe: set[str] = set()
+                    for meta in staged_events_meta:
+                        eid = meta["event_id"]
+                        if eid in already_processed_ids or eid in seen_new_pe:
+                            continue
+                        seen_new_pe.add(eid)
+                        db.add(ProcessedEvent(
+                            event_id=eid,
+                            venue=meta["venue"],
+                            market_type=meta["market_type"],
+                            instrument_id=meta["instrument_id"],
+                            event_type=meta["event_type"],
+                            batch_id=batch_id,
+                            created_at=now,
+                        ))
+
+                    for (venue, market_type, inst_id, symbol, tf), rows in silver_klines_snap.items():
+                        await self._upsert_closed_klines_sql(
+                            db, symbol, tf, rows, now, venue=venue, market_type=market_type, instrument_id=inst_id
+                        )
                         await DataQualityService.evaluate_klines(
                             db, symbol=symbol, timeframe=tf, limit=200, check_mode="STREAM", commit=False
                         )
@@ -567,21 +672,28 @@ class MedallionStreamConsumer:
                             db,
                             source_dataset="bronze_market_events",
                             target_dataset="silver_klines",
-                            transformation="stream_microbatch_upsert",
+                            transformation=f"stream_microbatch_upsert_{venue}_{market_type}",
                             records_in=len(rows),
                             records_out=len(rows),
                         )
 
-                    for symbol, t_rows in silver_trades_snap.items():
+                    for (venue, market_type, inst_id, symbol), t_rows in silver_trades_snap.items():
                         await DataQualityService.evaluate_agg_trades(
                             db, symbol=symbol, trades=t_rows, check_mode="STREAM", commit=False
                         )
 
-                    for (stream_type, symbol), rows in bronze_snap.items():
+                    for (venue, inst_id), tkr_rows in ticker_dq_snap.items():
+                        await DataQualityService.evaluate_exchange_tickers(
+                            db, venue=venue, instrument_id=inst_id, tickers=tkr_rows, check_mode="STREAM", commit=False
+                        )
+
+                    for (stream_type, venue, market_type, inst_id, symbol), rows in bronze_snap.items():
                         stmt = select(StreamCheckpoint).where(
                             and_(
                                 StreamCheckpoint.consumer_name == self.durable_name,
-                                StreamCheckpoint.symbol == symbol,
+                                StreamCheckpoint.venue == venue,
+                                StreamCheckpoint.market_type == market_type,
+                                StreamCheckpoint.instrument_id == inst_id,
                                 StreamCheckpoint.stream_type == stream_type,
                             )
                         )
@@ -592,6 +704,7 @@ class MedallionStreamConsumer:
                         )
                         row_seqs = [int(r.get("_stream_seq") or 0) for r in rows]
                         max_row_seq = max(row_seqs) if row_seqs else max_seq
+                        sample_subject = str(rows[-1].get("_subject") or f"market.{stream_type}.{venue}.{market_type}.{inst_id}")
 
                         state_meta = None
                         if stream_type == "aggTrade":
@@ -601,7 +714,10 @@ class MedallionStreamConsumer:
                         if ckpt is None:
                             ckpt = StreamCheckpoint(
                                 consumer_name=self.durable_name,
-                                subject=f"market.{stream_type}.{symbol}",
+                                venue=venue,
+                                market_type=market_type,
+                                instrument_id=inst_id,
+                                subject=sample_subject,
                                 symbol=symbol,
                                 stream_type=stream_type,
                                 last_event_time=last_ev_time,
@@ -615,13 +731,16 @@ class MedallionStreamConsumer:
                             db.add(ckpt)
                         else:
                             prev_seq = int(ckpt.last_stream_seq or 0)
-                            # Monotonic sequence guard prevents double-counting after restart redelivery
                             if existing_ledger is not None:
                                 new_count = 0
                             else:
                                 new_count = sum(
-                                    1 for s in row_seqs if s == 0 or s > prev_seq
+                                    1
+                                    for r in rows
+                                    if r.get("event_id") not in already_processed_ids
+                                    and (int(r.get("_stream_seq") or 0) == 0 or int(r.get("_stream_seq") or 0) > prev_seq)
                                 )
+                            ckpt.subject = sample_subject
                             ckpt.last_event_time = max(ckpt.last_event_time, last_ev_time) if ckpt.last_event_time else last_ev_time
                             ckpt.last_stream_seq = max(prev_seq, max_row_seq, max_seq)
                             ckpt.processed_count = int(ckpt.processed_count or 0) + new_count
@@ -633,6 +752,12 @@ class MedallionStreamConsumer:
                     await db.commit()
                     sql_committed = True
                     self.last_batch_state = "COMMITTED"
+
+                # 2b. Safe deferred cleanup of superseded Silver files ONLY AFTER SQL commit succeeded
+                if superseded_files:
+                    to_delete = [old_k for old_k in set(superseded_files) if old_k not in newly_written_files]
+                    if to_delete:
+                        await asyncio.to_thread(self.medallion.cleanup_superseded_keys, to_delete)
 
                 # 3. Post-commit hooks: mark dedup cache & dispatch closed-candle callbacks
                 self._dedup.commit_keys(staged_event_ids)
@@ -678,6 +803,18 @@ class MedallionStreamConsumer:
                 if self.telemetry:
                     self.telemetry.record_stage_error("medallion_flush")
                 PROCESSING_FAILURES.labels(stage="microbatch_flush").inc()
+                # Roll back newly staged Bronze/Silver files if SQL commit failed so old files remain intact & no orphans linger
+                if not sql_committed and newly_written_files:
+                    def _rollback_staged_files():
+                        for staged_k in newly_written_files:
+                            try:
+                                self.medallion.backend.delete(staged_k)
+                            except Exception:
+                                pass
+                    try:
+                        await asyncio.to_thread(_rollback_staged_files)
+                    except Exception:
+                        pass
                 logger.error(f"Micro-batch flush failed before commit ({exc}); NAKing {len(ack_msgs)} messages for redelivery")
                 is_cancel = isinstance(exc, asyncio.CancelledError)
                 for m in ack_msgs:
@@ -698,10 +835,18 @@ class MedallionStreamConsumer:
         timeframe: str,
         rows: List[Dict[str, Any]],
         now: datetime,
+        venue: str = "binance",
+        market_type: str = "spot",
+        instrument_id: Optional[str] = None,
     ) -> None:
-        """Upsert klines with open->closed promotion and SyncCheckpoint synchronization (REQ-DP-KLN-01)."""
+        """Upsert klines isolated by (venue, market_type, instrument_id, timeframe, open_time)."""
         if not rows:
             return
+
+        venue_low = venue.lower()
+        market_low = market_type.lower()
+        inst_up = (instrument_id or symbol).upper()
+        base_def, quote_def = infer_base_quote(inst_up)
 
         dedup_by_ot: Dict[datetime, Dict[str, Any]] = {}
         for r in rows:
@@ -716,7 +861,13 @@ class MedallionStreamConsumer:
 
         open_times = sorted(dedup_by_ot.keys())
         existing_stmt = select(Kline).where(
-            and_(Kline.symbol == symbol, Kline.timeframe == timeframe, Kline.open_time.in_(open_times))
+            and_(
+                Kline.venue == venue_low,
+                Kline.market_type == market_low,
+                Kline.instrument_id == inst_up,
+                Kline.timeframe == timeframe,
+                Kline.open_time.in_(open_times),
+            )
         )
         existing_rows = (await db.execute(existing_stmt)).scalars().all()
         existing_by_ot: Dict[datetime, Kline] = {k.open_time: k for k in existing_rows}
@@ -746,7 +897,13 @@ class MedallionStreamConsumer:
                     ek.is_closed = incoming_closed
             else:
                 new_klines.append(Kline(
+                    venue=venue_low,
+                    market_type=market_low,
+                    instrument_id=inst_up,
                     symbol=symbol,
+                    base_asset=str(r.get("base_asset") or base_def).upper(),
+                    quote_asset=str(r.get("quote_asset") or quote_def).upper(),
+                    price_type=str(r.get("price_type") or "ohlcv_close").lower(),
                     timeframe=timeframe,
                     open_time=ot,
                     close_time=ct,
@@ -770,20 +927,35 @@ class MedallionStreamConsumer:
         if sym_obj:
             sym_obj.last_synced_at = now
 
-        # Keep SyncCheckpoint synchronized with stream kline persistence
+        # Keep SyncCheckpoint synchronized with multi-venue stream kline persistence
         stats_res = await db.execute(
             select(func.count(Kline.id), func.min(Kline.open_time), func.max(Kline.open_time), func.max(Kline.close_time)).where(
-                and_(Kline.symbol == symbol, Kline.timeframe == timeframe)
+                and_(
+                    Kline.venue == venue_low,
+                    Kline.market_type == market_low,
+                    Kline.instrument_id == inst_up,
+                    Kline.timeframe == timeframe,
+                )
             )
         )
         total_cnt, min_open, max_open, max_close = stats_res.one()
         sync_cp = (
             await db.execute(
-                select(SyncCheckpoint).where(and_(SyncCheckpoint.symbol == symbol, SyncCheckpoint.timeframe == timeframe))
+                select(SyncCheckpoint).where(
+                    and_(
+                        SyncCheckpoint.venue == venue_low,
+                        SyncCheckpoint.market_type == market_low,
+                        SyncCheckpoint.instrument_id == inst_up,
+                        SyncCheckpoint.timeframe == timeframe,
+                    )
+                )
             )
         ).scalar_one_or_none()
         if sync_cp is None:
             db.add(SyncCheckpoint(
+                venue=venue_low,
+                market_type=market_low,
+                instrument_id=inst_up,
                 symbol=symbol,
                 timeframe=timeframe,
                 first_open_time=min_open,
@@ -805,6 +977,34 @@ class MedallionStreamConsumer:
             sync_cp.total_candles = int(total_cnt or 0)
             sync_cp.last_sync_status = "SUCCESS"
             sync_cp.updated_at = now
+
+    async def replay_dlq_events(self, db: AsyncSession, limit: int = 50) -> int:
+        """Replay quarantined DeadLetterEvent payloads back into broker subjects."""
+        rows = (
+            await db.execute(
+                select(DeadLetterEvent)
+                .where(DeadLetterEvent.status == "QUARANTINED")
+                .order_by(DeadLetterEvent.created_at.asc())
+                .limit(limit)
+            )
+        ).scalars().all()
+        replayed = 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        for row in rows:
+            target_subject = row.subject
+            if target_subject.startswith("market.dlq."):
+                continue
+            await self.broker.publish(
+                subject=target_subject,
+                payload=row.payload_json.encode("utf-8"),
+                msg_id=row.event_id,
+            )
+            row.status = "REPLAYED"
+            row.replayed_at = now
+            replayed += 1
+        if replayed > 0:
+            await db.commit()
+        return replayed
 
     def stats(self) -> Dict[str, Any]:
         return {

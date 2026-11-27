@@ -47,7 +47,7 @@ def test_canonical_ws_normalization_and_validation():
     assert evt.symbol == "BTCUSDT"
     assert evt.agg_trade_id == 991
     assert evt.price == 65000.5
-    assert subject_for_event(evt) == "market.aggtrade.BTCUSDT"
+    assert subject_for_event(evt) == "market.aggtrade.binance.spot.BTCUSDT"
 
     kline_raw = {
         "stream": "btcusdt@kline_1m",
@@ -65,7 +65,7 @@ def test_canonical_ws_normalization_and_validation():
     kevt = normalize_binance_ws_payload(kline_raw)
     assert isinstance(kevt, CanonicalKlineEvent)
     assert kevt.is_closed is True
-    assert subject_for_event(kevt) == "market.kline.1m.BTCUSDT"
+    assert subject_for_event(kevt) == "market.kline.binance.spot.1m.BTCUSDT"
 
     # Malformed OHLC geometry (high < low)
     bad_kline = {

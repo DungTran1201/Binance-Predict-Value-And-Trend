@@ -33,6 +33,8 @@ export interface LiveSymbolUpdate {
     source: string;
     venue: string;
     product_id: string;
+    instrument_id?: string;
+    price_type?: string;
     price: number;
     best_bid?: number | null;
     best_ask?: number | null;

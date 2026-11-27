@@ -20,6 +20,7 @@ from backend.app.core.logging import get_logger
 from backend.app.core.metrics import BATCH_WRITE_LATENCY, EVENTS_PERSISTED
 from backend.app.models.governance import DataCatalogEntry
 from backend.app.models.lake import BatchLedger, LakeManifestFile, LakeSnapshot
+from backend.app.schemas.events import infer_base_quote
 from backend.app.storage import StorageBackend, get_storage_backend
 from backend.app.storage.duckdb_engine import open_bounded_duckdb
 from backend.app.storage.lake_schemas import (
@@ -54,6 +55,26 @@ def _get_partition_lock(*parts: str) -> threading.RLock:
         return lock
 
 
+def _lock_for_silver_key(root_key: str, object_key: str) -> Optional[threading.RLock]:
+    """Resolve the matching partition RLock for a Silver kline/trade object key."""
+    parts = object_key.replace("\\", "/").split("/")
+    kv = {}
+    for seg in parts:
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            kv[k] = v
+    ev_type = kv.get("event_type")
+    venue = kv.get("venue") or kv.get("source") or "binance"
+    market = kv.get("market") or "spot"
+    inst = kv.get("instrument") or kv.get("symbol") or ""
+    dt_key = kv.get("dt") or ""
+    if ev_type == "klines" and kv.get("timeframe") and inst and dt_key:
+        return _get_partition_lock(root_key, "silver_klines", venue, market, inst, kv["timeframe"], dt_key)
+    if ev_type == "agg_trades" and inst and dt_key:
+        return _get_partition_lock(root_key, "silver_agg_trades", venue, market, inst, dt_key)
+    return None
+
+
 def _escape_duckdb_path(path_str: str) -> str:
     return path_str.replace("\\", "/").replace("'", "''")
 
@@ -74,8 +95,11 @@ class MedallionStorageManager:
         stream_name: str,
         symbol: str,
         records: List[Dict[str, Any]],
+        venue: Optional[str] = None,
+        market_type: Optional[str] = None,
+        instrument_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Compress and persist immutable raw event records to Bronze storage."""
+        """Compress and persist immutable raw event records (with vendor provenance) to Bronze storage."""
         if not records:
             return {"key": None, "records": 0, "bytes": 0, "file_meta": None}
 
@@ -86,9 +110,16 @@ class MedallionStorageManager:
         ts_str = now.strftime("%Y%m%dT%H%M%S")
         sym_up = symbol.upper()
         stream_low = stream_name.lower()
+
+        first_rec = records[0] if isinstance(records[0], dict) else {}
+        resolved_venue = str(venue or first_rec.get("venue") or "binance").strip().lower()
+        resolved_market = str(market_type or first_rec.get("market_type") or "spot").strip().lower()
+        resolved_inst = str(instrument_id or first_rec.get("instrument_id") or sym_up).strip().upper()
+        base_def, quote_def = infer_base_quote(resolved_inst)
+
         key = (
-            f"{settings.storage.bronze_subdir}/source=binance/stream={stream_low}/"
-            f"dt={dt_str}/symbol={sym_up}/part-{ts_str}-{uuid.uuid4().hex[:8]}.jsonl.zst"
+            f"{settings.storage.bronze_subdir}/venue={resolved_venue}/market={resolved_market}/"
+            f"stream={stream_low}/dt={dt_str}/instrument={resolved_inst}/part-{ts_str}-{uuid.uuid4().hex[:8]}.jsonl.zst"
         )
 
         normalized_lines: List[str] = []
@@ -96,9 +127,14 @@ class MedallionStorageManager:
         max_ts: Optional[datetime] = None
         for r in records:
             env = dict(r)
-            env.setdefault("schema_version", "1.1.0")
-            env.setdefault("source", "binance_rest" if stream_low.startswith("rest_") else "binance_ws")
+            env.setdefault("schema_version", "1.2.0")
+            env.setdefault("venue", resolved_venue)
+            env.setdefault("market_type", resolved_market)
+            env.setdefault("instrument_id", resolved_inst)
             env.setdefault("symbol", sym_up)
+            env.setdefault("base_asset", base_def)
+            env.setdefault("quote_asset", quote_def)
+            env.setdefault("source", f"{resolved_venue}_rest" if stream_low.startswith("rest_") else f"{resolved_venue}_ws")
             env.setdefault("event_type", "rest_kline" if stream_low.startswith("rest_") else stream_low)
             ing_raw = env.get("ingestion_time") or now.isoformat()
             env["ingestion_time"] = ing_raw
@@ -106,9 +142,9 @@ class MedallionStorageManager:
                 raw_k = env.get("raw_kline")
                 if isinstance(raw_k, list) and raw_k:
                     tf_part = env.get("timeframe", stream_low)
-                    env["event_id"] = f"rest_kline:{sym_up}:{tf_part}:{raw_k[0]}"
+                    env["event_id"] = f"{resolved_venue}:{resolved_market}:rest_kline:{resolved_inst}:{tf_part}:{raw_k[0]}"
                 else:
-                    env["event_id"] = f"{env['event_type']}:{sym_up}:{uuid.uuid4().hex[:12]}"
+                    env["event_id"] = f"{resolved_venue}:{resolved_market}:{env['event_type']}:{resolved_inst}:{uuid.uuid4().hex[:12]}"
             ev_ts = _parse_dt(env.get("event_time") or ing_raw)
             if min_ts is None or ev_ts < min_ts:
                 min_ts = ev_ts
@@ -162,10 +198,28 @@ class MedallionStorageManager:
     # ------------------------------------------------------------------
     # SILVER LAYER (Immutable partitioned Parquet + open->closed upsert)
     # ------------------------------------------------------------------
-    def _normalize_silver_kline_row(self, row: Dict[str, Any], symbol: str, timeframe: str) -> Dict[str, Any]:
+    def _normalize_silver_kline_row(
+        self,
+        row: Dict[str, Any],
+        symbol: str,
+        timeframe: str,
+        venue: Optional[str] = None,
+        market_type: Optional[str] = None,
+        instrument_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        resolved_venue = str(venue or row.get("venue") or "binance").strip().lower()
+        resolved_market = str(market_type or row.get("market_type") or "spot").strip().lower()
+        resolved_inst = str(instrument_id or row.get("instrument_id") or symbol).strip().upper()
+        base_def, quote_def = infer_base_quote(resolved_inst)
         return {
-            "symbol": symbol,
-            "timeframe": timeframe,
+            "venue": resolved_venue,
+            "market_type": resolved_market,
+            "instrument_id": resolved_inst,
+            "symbol": symbol.upper(),
+            "base_asset": str(row.get("base_asset") or base_def).upper(),
+            "quote_asset": str(row.get("quote_asset") or quote_def).upper(),
+            "price_type": str(row.get("price_type") or "ohlcv_close").lower(),
+            "timeframe": timeframe.lower(),
             "open_time": _parse_dt(row["open_time"]),
             "close_time": _parse_dt(row["close_time"]),
             "open": float(row["open"]),
@@ -188,7 +242,7 @@ class MedallionStorageManager:
                 if row.get("taker_buy_quote_asset_volume") is not None else None
             ),
             "is_closed": bool(row.get("is_closed", True)),
-            "source": str(row.get("source", "binance")),
+            "source": str(row.get("source", f"{resolved_venue}_ws")),
             "ingestion_time": _parse_dt(row.get("ingestion_time") or datetime.now(timezone.utc)),
         }
 
@@ -200,14 +254,22 @@ class MedallionStorageManager:
         cleanup_replaced: bool = True,
         force_reconcile: bool = False,
         source_keys_override: Optional[Dict[str, List[str]]] = None,
+        venue: Optional[str] = None,
+        market_type: Optional[str] = None,
+        instrument_id: Optional[str] = None,
+        defer_cleanup: bool = False,
     ) -> Dict[str, Any]:
-        """Deduplicate and persist validated OHLCV klines to immutable partitioned Silver Parquet."""
+        """Deduplicate and persist validated OHLCV klines to multi-venue Silver Parquet."""
         if not records:
-            return {"records": 0, "files": [], "file_metas": []}
+            return {"records": 0, "files": [], "file_metas": [], "superseded_keys": []}
 
         t0 = time.perf_counter()
         symbol = symbol.upper()
         timeframe = timeframe.lower()
+        first_rec = records[0] if isinstance(records[0], dict) else {}
+        venue_low = str(venue or first_rec.get("venue") or "binance").strip().lower()
+        market_low = str(market_type or first_rec.get("market_type") or "spot").strip().lower()
+        inst_up = str(instrument_id or first_rec.get("instrument_id") or symbol).strip().upper()
         root_key = self.backend.resolve_uri("")
 
         by_date: Dict[str, List[Dict[str, Any]]] = {}
@@ -215,47 +277,69 @@ class MedallionStorageManager:
             o, h, l, c, v = float(r["open"]), float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"])
             if h < l or h < o or h < c or l > o or l > c or v < 0:
                 continue
-            norm = self._normalize_silver_kline_row(r, symbol, timeframe)
+            norm = self._normalize_silver_kline_row(
+                r, symbol, timeframe, venue=venue_low, market_type=market_low, instrument_id=inst_up
+            )
             dt_key = norm["open_time"].strftime("%Y-%m-%d")
             by_date.setdefault(dt_key, []).append(norm)
 
         written_files: List[str] = []
+        superseded_keys: List[str] = []
         file_metas: List[Dict[str, Any]] = []
         total_rows = 0
 
         for dt_key, batch in by_date.items():
-            part_lock = _get_partition_lock(root_key, "silver_klines", symbol, timeframe, dt_key)
+            part_lock = _get_partition_lock(root_key, "silver_klines", venue_low, market_low, inst_up, timeframe, dt_key)
             with part_lock:
-                dedup_map: Dict[Tuple[str, str, datetime], Dict[str, Any]] = {}
+                dedup_map: Dict[Tuple[str, str, str, str, datetime], Dict[str, Any]] = {}
                 for b in batch:
-                    k = (b["symbol"], b["timeframe"], b["open_time"])
+                    k = (b["venue"], b["market_type"], b["instrument_id"], b["timeframe"], b["open_time"])
                     dedup_map[k] = merge_kline_records(dedup_map.get(k), b, force_reconcile=force_reconcile)
                 clean_batch = sorted(dedup_map.values(), key=lambda x: x["open_time"])
                 if not clean_batch:
                     continue
 
                 part_prefix = (
-                    f"{settings.storage.silver_subdir}/source=binance/event_type=klines/"
-                    f"timeframe={timeframe}/dt={dt_key}/symbol={symbol}"
+                    f"{settings.storage.silver_subdir}/venue={venue_low}/market={market_low}/"
+                    f"event_type=klines/timeframe={timeframe}/dt={dt_key}/instrument={inst_up}"
                 )
                 if source_keys_override is not None and dt_key in source_keys_override:
                     existing_keys = list(source_keys_override[dt_key])
                 else:
                     existing_keys = self.backend.list_keys(prefix=part_prefix, suffix=".parquet")
 
-                merged_rows: Dict[Tuple[str, str, datetime], Dict[str, Any]] = {}
+                merged_rows: Dict[Tuple[str, str, str, str, datetime], Dict[str, Any]] = {}
                 for old_key in existing_keys:
                     try:
                         old_table = pq.read_table(io.BytesIO(self.backend.read_bytes(old_key)))
                         for row in old_table.to_pylist():
-                            norm_old = self._normalize_silver_kline_row(row, row["symbol"], row["timeframe"])
-                            rk = (norm_old["symbol"], norm_old["timeframe"], norm_old["open_time"])
+                            norm_old = self._normalize_silver_kline_row(
+                                row,
+                                row.get("symbol", symbol),
+                                row.get("timeframe", timeframe),
+                                venue=row.get("venue", venue_low),
+                                market_type=row.get("market_type", market_low),
+                                instrument_id=row.get("instrument_id", inst_up),
+                            )
+                            rk = (
+                                norm_old["venue"],
+                                norm_old["market_type"],
+                                norm_old["instrument_id"],
+                                norm_old["timeframe"],
+                                norm_old["open_time"],
+                            )
                             merged_rows[rk] = merge_kline_records(merged_rows.get(rk), norm_old, force_reconcile=False)
                     except Exception as exc:
                         raise CorruptParquetError(f"Failed reading Silver Parquet {old_key}: {exc}") from exc
 
                 for item in clean_batch:
-                    rk = (item["symbol"], item["timeframe"], item["open_time"])
+                    rk = (
+                        item["venue"],
+                        item["market_type"],
+                        item["instrument_id"],
+                        item["timeframe"],
+                        item["open_time"],
+                    )
                     merged_rows[rk] = merge_kline_records(merged_rows.get(rk), item, force_reconcile=force_reconcile)
 
                 final_list = sorted(merged_rows.values(), key=lambda x: x["open_time"])
@@ -268,10 +352,11 @@ class MedallionStorageManager:
                 target_key = f"{part_prefix}/part-{dt_key}-{uuid.uuid4().hex[:8]}.parquet"
                 written_bytes = self.backend.write_bytes(target_key, payload)
 
-                if cleanup_replaced:
-                    for old_key in existing_keys:
-                        if old_key != target_key:
-                            self.backend.delete(old_key)
+                replaced = [old_key for old_key in existing_keys if old_key != target_key]
+                superseded_keys.extend(replaced)
+                if cleanup_replaced and not defer_cleanup:
+                    for old_key in replaced:
+                        self.backend.delete(old_key)
 
                 written_files.append(target_key)
                 file_metas.append({
@@ -291,7 +376,12 @@ class MedallionStorageManager:
 
         BATCH_WRITE_LATENCY.labels(layer="silver").observe(time.perf_counter() - t0)
         EVENTS_PERSISTED.labels(layer="silver", symbol=symbol).inc(total_rows)
-        return {"records": total_rows, "files": written_files, "file_metas": file_metas}
+        return {
+            "records": total_rows,
+            "files": written_files,
+            "file_metas": file_metas,
+            "superseded_keys": superseded_keys,
+        }
 
     def write_silver_trades(
         self,
@@ -299,13 +389,22 @@ class MedallionStorageManager:
         records: List[Dict[str, Any]],
         cleanup_replaced: bool = True,
         auto_compact_threshold: int = 6,
+        venue: Optional[str] = None,
+        market_type: Optional[str] = None,
+        instrument_id: Optional[str] = None,
+        defer_cleanup: bool = False,
     ) -> Dict[str, Any]:
-        """Persist micro-batch validated aggTrade events into immutable partitioned Silver Parquet."""
+        """Persist micro-batch validated aggTrade events into multi-venue Silver Parquet."""
         if not records:
-            return {"records": 0, "files": [], "file_metas": [], "compacted": False}
+            return {"records": 0, "files": [], "file_metas": [], "compacted": False, "superseded_keys": []}
 
         t0 = time.perf_counter()
         symbol = symbol.upper()
+        first_rec = records[0] if isinstance(records[0], dict) else {}
+        venue_low = str(venue or first_rec.get("venue") or "binance").strip().lower()
+        market_low = str(market_type or first_rec.get("market_type") or "spot").strip().lower()
+        inst_up = str(instrument_id or first_rec.get("instrument_id") or symbol).strip().upper()
+        base_def, quote_def = infer_base_quote(inst_up)
         root_key = self.backend.resolve_uri("")
         by_date: Dict[str, List[Dict[str, Any]]] = {}
 
@@ -318,8 +417,17 @@ class MedallionStorageManager:
             event_dt = _parse_dt(r.get("event_time") or trade_dt)
             ing_dt = _parse_dt(r.get("ingestion_time") or datetime.now(timezone.utc))
             dt_key = trade_dt.strftime("%Y-%m-%d")
+            r_venue = str(r.get("venue") or venue_low).strip().lower()
+            r_market = str(r.get("market_type") or market_low).strip().lower()
+            r_inst = str(r.get("instrument_id") or inst_up).strip().upper()
             by_date.setdefault(dt_key, []).append({
+                "venue": r_venue,
+                "market_type": r_market,
+                "instrument_id": r_inst,
                 "symbol": symbol,
+                "base_asset": str(r.get("base_asset") or base_def).upper(),
+                "quote_asset": str(r.get("quote_asset") or quote_def).upper(),
+                "price_type": str(r.get("price_type") or "last_trade").lower(),
                 "agg_trade_id": int(r["agg_trade_id"]),
                 "price": price,
                 "quantity": qty,
@@ -328,21 +436,25 @@ class MedallionStorageManager:
                 "trade_time": trade_dt,
                 "event_time": event_dt,
                 "ingestion_time": ing_dt,
-                "source": str(r.get("source", "binance_ws")),
+                "source": str(r.get("source", f"{r_venue}_ws")),
             })
 
         written_files: List[str] = []
+        superseded_keys: List[str] = []
         file_metas: List[Dict[str, Any]] = []
         total_rows = 0
         compacted_any = False
         now_str = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
 
         for dt_key, batch in by_date.items():
-            part_lock = _get_partition_lock(root_key, "silver_agg_trades", symbol, dt_key)
+            part_lock = _get_partition_lock(root_key, "silver_agg_trades", venue_low, market_low, inst_up, dt_key)
             with part_lock:
-                dedup = {(b["symbol"], b["agg_trade_id"]): b for b in batch}
+                dedup = {(b["venue"], b["market_type"], b["instrument_id"], b["agg_trade_id"]): b for b in batch}
                 clean = sorted(dedup.values(), key=lambda x: x["agg_trade_id"])
-                part_prefix = f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades/dt={dt_key}/symbol={symbol}"
+                part_prefix = (
+                    f"{settings.storage.silver_subdir}/venue={venue_low}/market={market_low}/"
+                    f"event_type=agg_trades/dt={dt_key}/instrument={inst_up}"
+                )
                 target_key = f"{part_prefix}/part-{now_str}-{uuid.uuid4().hex[:8]}.parquet"
                 table = pa.Table.from_pylist(clean, schema=SILVER_TRADE_SCHEMA)
                 buf = io.BytesIO()
@@ -373,12 +485,14 @@ class MedallionStorageManager:
                         existing,
                         dt_key,
                         symbol=symbol,
-                        cleanup_replaced=cleanup_replaced,
+                        cleanup_replaced=cleanup_replaced and not defer_cleanup,
                     )
                     if comp_meta is not None:
                         compacted_any = True
                         written_files.append(comp_meta["object_key"])
                         file_metas.append(comp_meta)
+                        if defer_cleanup:
+                            superseded_keys.extend(k for k in existing if k != comp_meta["object_key"])
                         continue
 
                 written_files.append(target_key)
@@ -391,6 +505,7 @@ class MedallionStorageManager:
             "files": written_files,
             "file_metas": file_metas,
             "compacted": compacted_any,
+            "superseded_keys": superseded_keys,
         }
 
     def _compact_trade_partition(
@@ -401,12 +516,23 @@ class MedallionStorageManager:
         symbol: Optional[str] = None,
         cleanup_replaced: bool = True,
     ) -> Optional[Dict[str, Any]]:
-        merged: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        merged: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
         for k in keys:
             try:
                 tbl = pq.read_table(io.BytesIO(self.backend.read_bytes(k)))
                 for row in tbl.to_pylist():
-                    merged[(row["symbol"], int(row["agg_trade_id"]))] = row
+                    sym_r = str(row.get("symbol", symbol or "UNKNOWN")).upper()
+                    inst_r = str(row.get("instrument_id") or sym_r).upper()
+                    venue_r = str(row.get("venue") or "binance").lower()
+                    mkt_r = str(row.get("market_type") or "spot").lower()
+                    base_r, quote_r = infer_base_quote(inst_r)
+                    row.setdefault("venue", venue_r)
+                    row.setdefault("market_type", mkt_r)
+                    row.setdefault("instrument_id", inst_r)
+                    row.setdefault("base_asset", base_r)
+                    row.setdefault("quote_asset", quote_r)
+                    row.setdefault("price_type", "last_trade")
+                    merged[(venue_r, mkt_r, inst_r, int(row["agg_trade_id"]))] = row
             except Exception as exc:
                 raise CorruptParquetError(f"Failed reading Silver agg_trade Parquet {k}: {exc}") from exc
         if not merged:
@@ -444,18 +570,32 @@ class MedallionStorageManager:
         timeframe: str,
         limit: int = 1000,
         keys_override: Optional[List[str]] = None,
+        venue: str = "binance",
+        market_type: str = "spot",
+        instrument_id: Optional[str] = None,
     ) -> pd.DataFrame:
-        """Query Silver Parquet klines via DuckDB (local FS) or PyArrow fallback, deduplicated."""
+        """Query Silver Parquet klines via DuckDB or PyArrow fallback, isolated by venue/market/instrument."""
         symbol_up = symbol.upper()
         tf_low = timeframe.lower()
+        venue_low = venue.lower()
+        market_low = market_type.lower()
+        inst_up = (instrument_id or symbol_up).upper()
+
         if keys_override is not None:
             keys = list(keys_override)
         else:
-            prefix = f"{settings.storage.silver_subdir}/source=binance/event_type=klines/timeframe={tf_low}"
+            prefix = f"{settings.storage.silver_subdir}/venue={venue_low}/market={market_low}/event_type=klines/timeframe={tf_low}"
             keys = [
                 k for k in self.backend.list_keys(prefix=prefix, suffix=".parquet")
-                if f"/symbol={symbol_up}/" in k
+                if f"/instrument={inst_up}/" in k
             ]
+            # Preserve backward compatibility with pre-Phase1 legacy partitions
+            if not keys and venue_low == "binance" and market_low == "spot":
+                legacy_prefix = f"{settings.storage.silver_subdir}/source=binance/event_type=klines/timeframe={tf_low}"
+                keys = [
+                    k for k in self.backend.list_keys(prefix=legacy_prefix, suffix=".parquet")
+                    if f"/symbol={symbol_up}/" in k
+                ]
         if not keys:
             return pd.DataFrame()
 
@@ -925,20 +1065,49 @@ class MedallionStorageManager:
         stmt = stmt.order_by(LakeManifestFile.object_key.asc())
         return list((await db.execute(stmt)).scalars().all())
 
+    def cleanup_superseded_keys(self, keys: List[str]) -> int:
+        """Delete superseded Silver files safely under their corresponding partition locks."""
+        root_key = self.backend.resolve_uri("")
+        deleted = 0
+        for key in dict.fromkeys(keys):
+            lock = _lock_for_silver_key(root_key, key)
+            if lock is not None:
+                with lock:
+                    if self.backend.exists(key):
+                        self.backend.delete(key)
+                        deleted += 1
+            elif self.backend.exists(key):
+                self.backend.delete(key)
+                deleted += 1
+        return deleted
+
     async def compact_silver_trades(
         self,
         db: AsyncSession,
         symbol: str,
         dt_key: str,
         cleanup_replaced: bool = False,
+        venue: str = "binance",
+        market_type: str = "spot",
+        instrument_id: Optional[str] = None,
     ) -> Optional[LakeSnapshot]:
-        """Compact all silver_agg_trades fragments for (symbol, dt_key) into a new ACTIVE snapshot."""
+        """Compact all silver_agg_trades fragments for (venue, market_type, instrument_id, dt_key)."""
         symbol_up = symbol.upper()
-        part_prefix = f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades/dt={dt_key}/symbol={symbol_up}"
+        venue_low = venue.strip().lower()
+        market_low = market_type.strip().lower()
+        inst_up = (instrument_id or symbol_up).strip().upper()
+        part_prefix = (
+            f"{settings.storage.silver_subdir}/venue={venue_low}/market={market_low}/"
+            f"event_type=agg_trades/dt={dt_key}/instrument={inst_up}"
+        )
+        legacy_prefix = f"{settings.storage.silver_subdir}/source=binance/event_type=agg_trades/dt={dt_key}/symbol={symbol_up}"
         manifest_keys = await self.get_active_manifest_keys(
             db, "silver_agg_trades", symbol=symbol_up, dt_key=dt_key
         )
-        keys = manifest_keys or self.backend.list_keys(prefix=part_prefix, suffix=".parquet")
+        disk_keys = self.backend.list_keys(prefix=part_prefix, suffix=".parquet")
+        if venue_low == "binance" and market_low == "spot":
+            disk_keys = list(dict.fromkeys([*disk_keys, *self.backend.list_keys(prefix=legacy_prefix, suffix=".parquet")]))
+        keys = manifest_keys or disk_keys
         if len(keys) <= 1:
             return None
         comp_meta = self._compact_trade_partition(
@@ -969,27 +1138,42 @@ class MedallionStorageManager:
         timeframe: str,
         dt_key: str,
         cleanup_replaced: bool = False,
+        venue: str = "binance",
+        market_type: str = "spot",
+        instrument_id: Optional[str] = None,
     ) -> Optional[LakeSnapshot]:
-        """Compact all silver_klines fragments for (symbol, timeframe, dt_key) into one compacted file."""
+        """Compact all silver_klines fragments for (venue, market_type, instrument_id, timeframe, dt_key)."""
         symbol_up = symbol.upper()
         tf_low = timeframe.lower()
+        venue_low = venue.strip().lower()
+        market_low = market_type.strip().lower()
+        inst_up = (instrument_id or symbol_up).strip().upper()
         part_prefix = (
+            f"{settings.storage.silver_subdir}/venue={venue_low}/market={market_low}/"
+            f"event_type=klines/timeframe={tf_low}/dt={dt_key}/instrument={inst_up}"
+        )
+        legacy_prefix = (
             f"{settings.storage.silver_subdir}/source=binance/event_type=klines/"
             f"timeframe={tf_low}/dt={dt_key}/symbol={symbol_up}"
         )
         manifest_keys = await self.get_active_manifest_keys(
             db, "silver_klines", symbol=symbol_up, timeframe=tf_low, dt_key=dt_key
         )
-        keys = manifest_keys or self.backend.list_keys(prefix=part_prefix, suffix=".parquet")
+        disk_keys = self.backend.list_keys(prefix=part_prefix, suffix=".parquet")
+        if venue_low == "binance" and market_low == "spot":
+            disk_keys = list(dict.fromkeys([*disk_keys, *self.backend.list_keys(prefix=legacy_prefix, suffix=".parquet")]))
+        keys = manifest_keys or disk_keys
         if not keys:
             return None
-        merged: Dict[Tuple[str, str, datetime], Dict[str, Any]] = {}
+        merged: Dict[Tuple[str, str, str, str, datetime], Dict[str, Any]] = {}
         for k in keys:
             try:
                 tbl = pq.read_table(io.BytesIO(self.backend.read_bytes(k)))
                 for row in tbl.to_pylist():
-                    norm = self._normalize_silver_kline_row(row, symbol_up, tf_low)
-                    rk = (norm["symbol"], norm["timeframe"], norm["open_time"])
+                    norm = self._normalize_silver_kline_row(
+                        row, symbol_up, tf_low, venue=venue_low, market_type=market_low, instrument_id=inst_up
+                    )
+                    rk = (norm["venue"], norm["market_type"], norm["instrument_id"], norm["timeframe"], norm["open_time"])
                     merged[rk] = merge_kline_records(merged.get(rk), norm, force_reconcile=False)
             except Exception as exc:
                 raise CorruptParquetError(f"Failed reading Silver kline Parquet {k}: {exc}") from exc

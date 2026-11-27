@@ -11,9 +11,15 @@
 
 ---
 
-## 1. `IFC-DP-001` — Canonical Market Event Schemas (v1.1.0)
+## 1. `IFC-DP-001` — Canonical Market Event Schemas (v1.2.0)
 
-Defined in `backend/app/schemas/events.py` (`CANONICAL_EVENT_SCHEMA_VERSION = "1.1.0"`). Backward compatible with v1.0.0 consumers (`schema_version` accepts `"1.0.0"` and `"1.1.0"`).
+Defined in `backend/app/schemas/events.py` (`CANONICAL_EVENT_SCHEMA_VERSION = "1.2.0"`). Backward compatible with v1.0.0/v1.1.0 consumers. All canonical events include explicit provenance & taxonomy fields:
+- `venue`: Exchange identifier (`"binance"`, `"coinbase"`, etc.)
+- `market_type`: `"spot" | "perpetual_futures" | "futures" | "index"`
+- `instrument_id`: Native exchange instrument (`"BTCUSDT"`, `"BTC-USD"`)
+- `base_asset`, `quote_asset`: Explicit base/quote currencies (never conflating `USD` with `USDT`)
+- `price_type`: `"last_trade" | "ohlcv_close" | "mark" | "index" | "mid" | "spot_ticker"`
+- `raw_payload`: Optional preserved vendor JSON payload for raw Bronze archival & replay
 
 ### 1.1 `CanonicalAggTradeEvent`
 
@@ -58,8 +64,10 @@ Defined in `backend/app/schemas/events.py` (`CANONICAL_EVENT_SCHEMA_VERSION = "1
 
 | Subject Pattern | Plane / Transport | Publisher | Subscriber(s) | Purpose |
 |---|---|---|---|---|
-| `market.aggtrade.<SYMBOL>` | JetStream (`MARKET_EVENTS`) | `BoundedEventProducer` (`COMP-DP-01`) | `MedallionStreamConsumer` (`COMP-DP-03`) | Durable canonical aggregate trades |
-| `market.kline.<TF>.<SYMBOL>` | JetStream (`MARKET_EVENTS`) | `BoundedEventProducer` (`COMP-DP-01`) | `MedallionStreamConsumer` (`COMP-DP-03`) | Durable canonical candlestick bars |
+| `market.aggtrade.<VENUE>.<MARKET>.<INST>` | JetStream (`MARKET_EVENTS`) | `BoundedEventProducer` (`COMP-DP-01`) | `MedallionStreamConsumer` (`COMP-DP-03`) | Durable canonical aggregate trades |
+| `market.kline.<VENUE>.<MARKET>.<TF>.<INST>` | JetStream (`MARKET_EVENTS`) | `BoundedEventProducer` (`COMP-DP-01`) | `MedallionStreamConsumer` (`COMP-DP-03`) | Durable canonical candlestick bars |
+| `market.markprice.<VENUE>.<MARKET>.<INST>` | JetStream (`MARKET_EVENTS`) | `BoundedEventProducer` (`COMP-DP-01`) | `MedallionStreamConsumer` (`COMP-DP-03`) | Durable perpetual mark price & funding rate |
+| `market.ticker.<VENUE>.<MARKET>.<INST>` | JetStream (`MARKET_EVENTS`) | `BoundedEventProducer` (`COMP-DP-01`) | `MedallionStreamConsumer` (`COMP-DP-03`) | Durable cross-venue L1 ticker & bid/ask |
 | `market.dlq.<STREAM>.<SYMBOL>` | JetStream (`MARKET_DLQ`) | Ingestor quarantine / Consumer DLQ | DLQ Inspector / Replay | Quarantined malformed or max-delivery failures |
 | `serving.market.<SYMBOL>` | NATS Core (ephemeral) | `StreamProcessor` (post-coalesce / post-commit) | API `ServingGatewayBridge` -> `WSBroadcastHub` | Low-latency (`~0.24 ms` measured) tick & analytics fan-out |
 | `serving.events.closed_bar` | NATS Core (ephemeral) | `StreamProcessor` (post-SQL commit) | API `ServingGatewayBridge`, `WorkflowWorker` | Cache invalidation & post-commit closed-candle inference trigger |
@@ -78,7 +86,7 @@ Note: Verified in installed `nats-py 2.16.0` (`nats.js.api.StreamConfig.as_dict`
 
 | Stream | Subjects | Retention / Storage / Discard | `max_bytes` Split | `max_age` | `duplicate_window` |
 |---|---|---|---|---|---|
-| `MARKET_EVENTS` | `market.aggtrade.*`, `market.kline.>` | `LIMITS` / `FILE` / `OLD` | `70%` of `nats_max_file_mb` | `retention_bronze_days * 86400` (`3d`/`7d`/`30d`) | `nats_dedup_window_sec` (`120s`) |
+| `MARKET_EVENTS` | `market.aggtrade.>`, `market.kline.>`, `market.markprice.>`, `market.ticker.>` | `LIMITS` / `FILE` / `OLD` | `75%` of `nats_max_file_mb` | `retention_bronze_days * 86400` (`3d`/`7d`/`30d`) | `nats_dedup_window_sec` (`120s`) |
 | `MARKET_DLQ` | `market.dlq.>` | `LIMITS` / `FILE` / `OLD` | `max(4MB, 20% of nats_max_file_mb)` | `retention_silver_days * 86400` (`14d`/`30d`/`90d`) | `0` (disabled) |
 
 - **Storage Allocation & Fallback Ladder Fix**: Reserving `70% + 20% = 90%` leaves `10%` server file headroom (`12.8 MB` free on LITE `128 MB`). On `"insufficient storage"` during `add_stream`, degrade proportionally `[1.0, 0.85, 0.70, 0.50, 0.25]` of target `max_b` (minimum `4 MB`) instead of dropping straight to `32 MB` (`broker.py:233`).

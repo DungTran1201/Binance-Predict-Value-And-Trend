@@ -49,7 +49,11 @@ def test_normalize_binance_futures_mark_price_valid_and_invalid():
     assert evt.index_price == 65000.0
     assert evt.funding_rate == pytest.approx(0.00015)
     assert evt.basis_bps == pytest.approx(15.3846, rel=1e-3)
-    assert subject_for_event(evt) == "market.markprice.BTCUSDT"
+    assert evt.venue == "binance"
+    assert evt.market_type == "perpetual_futures"
+    assert evt.price_type == "mark"
+    assert evt.quote_asset == "USDT"
+    assert subject_for_event(evt) == "market.markprice.binance.perpetual_futures.BTCUSDT"
 
     rest_evt = normalize_binance_futures_mark_price({
         "symbol": "ETHUSDT",
@@ -86,10 +90,14 @@ def test_normalize_coinbase_ticker_valid_control_and_invalid():
     assert evt is not None
     assert evt.event_type == "exchangeTicker"
     assert evt.venue == "coinbase"
+    assert evt.market_type == "spot"
+    assert evt.instrument_id == "BTC-USD"
     assert evt.product_id == "BTC-USD"
-    assert evt.symbol == "BTCUSDT"
+    assert evt.symbol == "BTCUSD"
+    assert evt.quote_asset == "USD"
+    assert evt.price_type == "spot_ticker"
     assert evt.spread_bps == pytest.approx(2.0, rel=1e-3)
-    assert subject_for_event(evt) == "market.ticker.coinbase.BTCUSDT"
+    assert subject_for_event(evt) == "market.ticker.coinbase.spot.BTC-USD"
 
     bad = dict(raw, best_bid="65100.00", best_ask="65000.00")
     with pytest.raises(NormalizationError):
@@ -156,7 +164,8 @@ async def test_hot_sources_registry_and_consumer_pipeline(tmp_path: Path):
     assert flush_res["bronze_records"] == 2
     assert "BTCUSDT" in ws_hub._pending_symbols
     assert "futures_mark" in ws_hub._pending_symbols["BTCUSDT"]
-    assert "coinbase_ticker" in ws_hub._pending_symbols["BTCUSDT"]
+    assert "BTC-USD" in ws_hub._pending_symbols
+    assert "coinbase_ticker" in ws_hub._pending_symbols["BTC-USD"]
 
     await broker.close()
     await engine.dispose()
