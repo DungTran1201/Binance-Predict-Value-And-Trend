@@ -20,7 +20,15 @@ import websockets
 from backend.app.core.config import settings
 from backend.app.core.database import AsyncSessionLocal
 from backend.app.core.logging import get_logger
-from backend.app.core.metrics import DLQ_EVENTS, EVENTS_RECEIVED, PROCESSING_FAILURES
+from backend.app.core.security import build_tls_ssl_context
+from backend.app.core.metrics import (
+    DLQ_EVENTS,
+    EVENTS_RECEIVED,
+    PROCESSING_FAILURES,
+    RATE_LIMIT_EVENTS_TOTAL,
+    RECONNECTS_TOTAL,
+    record_venue_event_time,
+)
 from backend.app.models.governance import DeadLetterEvent
 from backend.app.schemas.events import CanonicalMarketEvent
 from backend.app.streaming.normalizer import (
@@ -43,6 +51,8 @@ class BaseWebSocketHotSource(ABC):
     display_name: str
     station_code: str
     stream_label: str
+    venue: str = "binance"
+    market_type: str = "spot"
 
     def __init__(
         self,
@@ -63,6 +73,7 @@ class BaseWebSocketHotSource(ABC):
         self.received_count = 0
         self.malformed_count = 0
         self.reconnect_count = 0
+        self.rate_limit_count = 0
         self.last_event_time: Optional[datetime] = None
         self.last_error: Optional[str] = None
 
@@ -104,7 +115,13 @@ class BaseWebSocketHotSource(ABC):
 
     async def _record_malformed(self, raw_text: str, reason: str) -> None:
         self.malformed_count += 1
-        DLQ_EVENTS.labels(stream=self.source_id, symbol="UNKNOWN", reason="normalization").inc()
+        DLQ_EVENTS.labels(
+            venue=self.venue,
+            market_type=self.market_type,
+            stream=self.source_id,
+            symbol="UNKNOWN",
+            reason="normalization",
+        ).inc()
         try:
             async with AsyncSessionLocal() as db:
                 db.add(DeadLetterEvent(
@@ -131,8 +148,10 @@ class BaseWebSocketHotSource(ABC):
             attempt += 1
             try:
                 logger.info("Connecting hot source %s (%s)...", self.display_name, self.station_code)
+                ssl_ctx = build_tls_ssl_context() if url.startswith("wss://") else None
                 async with websockets.connect(
                     url,
+                    ssl=ssl_ctx,
                     open_timeout=10,
                     ping_interval=20,
                     ping_timeout=20,
@@ -178,7 +197,13 @@ class BaseWebSocketHotSource(ABC):
 
                         self.received_count += 1
                         self.last_event_time = ing_ts
-                        EVENTS_RECEIVED.labels(stream=event.event_type, symbol=event.symbol).inc()
+                        EVENTS_RECEIVED.labels(
+                            venue=event.venue,
+                            market_type=event.market_type,
+                            stream=event.event_type,
+                            symbol=event.symbol,
+                        ).inc()
+                        record_venue_event_time(event.venue, event.market_type, event.symbol, event.event_type, event.event_time)
 
                         await self.producer.enqueue(
                             subject=subject,
@@ -186,12 +211,15 @@ class BaseWebSocketHotSource(ABC):
                             msg_id=event.event_id,
                             symbol=event.symbol,
                             stream_label=event.event_type,
+                            venue=event.venue,
+                            market_type=event.market_type,
                         )
 
                 if self._running:
                     self.connected = False
                     self._ws = None
                     self.reconnect_count += 1
+                    RECONNECTS_TOTAL.labels(venue=self.venue, source=self.source_id).inc()
                     await asyncio.sleep(min(backoff, settings.streaming.reconnect_max_sec))
             except asyncio.CancelledError:
                 break
@@ -199,6 +227,7 @@ class BaseWebSocketHotSource(ABC):
                 self.connected = False
                 self._ws = None
                 self.reconnect_count += 1
+                RECONNECTS_TOTAL.labels(venue=self.venue, source=self.source_id).inc()
                 self.last_error = f"{type(exc).__name__}"
                 PROCESSING_FAILURES.labels(stage=self.source_id).inc()
                 jitter = random.uniform(0.1, 0.7)
@@ -216,12 +245,15 @@ class BaseWebSocketHotSource(ABC):
             "name": self.display_name,
             "station_code": self.station_code,
             "stream_type": self.stream_label,
+            "venue": self.venue,
+            "market_type": self.market_type,
             "connected": self.connected,
             "endpoint": self.active_endpoint,
             "symbols": self.symbols,
             "received_count": self.received_count,
             "malformed_count": self.malformed_count,
             "reconnect_count": self.reconnect_count,
+            "rate_limit_count": self.rate_limit_count,
             "last_event_time": self.last_event_time.isoformat() if self.last_event_time else None,
             "last_error": self.last_error,
         }
@@ -234,6 +266,8 @@ class BinanceFuturesMarkPriceSource(BaseWebSocketHotSource):
     display_name = "Binance Futures Mark & Funding"
     station_code = "ST-01B"
     stream_label = "markPrice@1s"
+    venue = "binance"
+    market_type = "perpetual_futures"
     _rest_url = "https://fapi.binance.com/fapi/v1/premiumIndex"
 
     def build_urls(self) -> List[str]:
@@ -257,26 +291,48 @@ class BinanceFuturesMarkPriceSource(BaseWebSocketHotSource):
             self.telemetry.record_stage("normalize", (time.perf_counter() - t_norm0) * 1000.0)
         self.received_count += 1
         self.last_event_time = ing_ts
-        EVENTS_RECEIVED.labels(stream=event.event_type, symbol=event.symbol).inc()
+        EVENTS_RECEIVED.labels(
+            venue=event.venue,
+            market_type=event.market_type,
+            stream=event.event_type,
+            symbol=event.symbol,
+        ).inc()
+        record_venue_event_time(event.venue, event.market_type, event.symbol, event.event_type, event.event_time)
         await self.producer.enqueue(
             subject=subject,
             payload=payload_bytes,
             msg_id=event.event_id,
             symbol=event.symbol,
             stream_label=event.event_type,
+            venue=event.venue,
+            market_type=event.market_type,
         )
 
     async def _poll_premium_index_loop(self) -> None:
         """Stream live Mark Price & Funding Rate via HTTPS /fapi/v1/premiumIndex when WS push stalls."""
         self.active_endpoint = self._rest_url
-        self.connected = True
-        self.last_error = None
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        logged_connected = False
+        ssl_ctx = build_tls_ssl_context()
+        async with httpx.AsyncClient(timeout=5.0, verify=ssl_ctx) as client:
             while self._running:
                 try:
                     t_rx0 = time.perf_counter()
                     resp = await client.get(self._rest_url)
-                    if resp.status_code == 200:
+                    if resp.status_code == 429:
+                        self.rate_limit_count += 1
+                        RATE_LIMIT_EVENTS_TOTAL.labels(venue=self.venue, endpoint="fapi_premiumIndex").inc()
+                        self.last_error = "HTTP 429 rate limited"
+                    elif resp.status_code == 200:
+                        if not logged_connected:
+                            self.connected = True
+                            self.last_error = None
+                            logged_connected = True
+                            logger.info(
+                                "Connected hot source %s (%s) via live HTTPS feed at %s",
+                                self.display_name,
+                                self.station_code,
+                                self._rest_url,
+                            )
                         if self.telemetry:
                             self.telemetry.record_stage("ws_ingest", (time.perf_counter() - t_rx0) * 1000.0)
                         ing_ts = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -297,14 +353,24 @@ class BinanceFuturesMarkPriceSource(BaseWebSocketHotSource):
 
     async def _run_loop(self) -> None:
         url = self.build_urls()[0]
+        logger.info("Connecting hot source %s (%s)...", self.display_name, self.station_code)
         try:
+            ssl_ctx = build_tls_ssl_context() if url.startswith("wss://") else None
             async with websockets.connect(
-                url, open_timeout=5, ping_interval=20, ping_timeout=20, max_queue=64
+                url,
+                ssl=ssl_ctx,
+                open_timeout=3.0,
+                close_timeout=1.0,
+                ping_interval=20,
+                ping_timeout=20,
+                max_queue=64,
             ) as ws:
                 self._ws = ws
+                first_frame = await asyncio.wait_for(ws.recv(), timeout=2.0)
                 self.connected = True
                 self.active_endpoint = url.split("?")[0]
-                first_frame = await asyncio.wait_for(ws.recv(), timeout=3.0)
+                self.last_error = None
+                logger.info("Connected hot source %s at %s", self.display_name, self.active_endpoint)
                 ing_ts = datetime.now(timezone.utc).replace(tzinfo=None)
                 await self._emit_normalized(json.loads(first_frame), ing_ts)
                 async for raw_frame in ws:
@@ -327,6 +393,8 @@ class CoinbaseTickerHotSource(BaseWebSocketHotSource):
     display_name = "Coinbase Exchange Ticker"
     station_code = "ST-01C"
     stream_label = "ticker"
+    venue = "coinbase"
+    market_type = "spot"
 
     def build_urls(self) -> List[str]:
         return [settings.streaming.coinbase_ws_url.rstrip("/")]

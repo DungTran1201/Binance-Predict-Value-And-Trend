@@ -216,10 +216,22 @@ export const api = {
   getExperiments: (symbol?: string): Promise<any[]> =>
     fetchJson(`${API_BASE}/models/experiments${buildQuery({ symbol })}`),
 
-  // System
+  // System & Monitoring
   getSystemStatus: (): Promise<SystemStatus> =>
     fetchJson<SystemStatus>(`${API_BASE}/system/status`),
 
   getSystemResources: (): Promise<SystemResourcesResponse> =>
-    fetchJson<SystemResourcesResponse>(`${API_BASE}/system/resources`)
+    fetchJson<SystemResourcesResponse>(`${API_BASE}/system/resources`),
+
+  getMonitoringOverview: (filters?: { venue?: string; market_type?: string; instrument_id?: string }): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/overview${buildQuery(filters || {})}`),
+
+  getMonitoringHistory: (minutes = 60, limit = 180, source: 'auto' | 'memory' | 'sql' = 'auto'): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/history${buildQuery({ minutes, limit, source })}`),
+
+  getMonitoringReliability: (filters?: { venue?: string; market_type?: string; instrument_id?: string }): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/reliability${buildQuery(filters || {})}`),
+
+  getMonitoringAlerts: (filters?: { severity?: string; category?: string; limit?: number }): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/alerts${buildQuery(filters || {})}`)
 };

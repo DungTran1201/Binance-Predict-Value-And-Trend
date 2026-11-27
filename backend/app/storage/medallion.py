@@ -17,7 +17,7 @@ import zstandard as zstd
 
 from backend.app.core.config import settings
 from backend.app.core.logging import get_logger
-from backend.app.core.metrics import BATCH_WRITE_LATENCY, EVENTS_PERSISTED
+from backend.app.core.metrics import BATCH_WRITE_LATENCY, EVENTS_PERSISTED, record_storage_delta
 from backend.app.models.governance import DataCatalogEntry
 from backend.app.models.lake import BatchLedger, LakeManifestFile, LakeSnapshot
 from backend.app.schemas.events import infer_base_quote
@@ -158,7 +158,15 @@ class MedallionStorageManager:
         written_bytes = self.backend.write_bytes(key, compressed)
 
         BATCH_WRITE_LATENCY.labels(layer="bronze").observe(time.perf_counter() - t0)
-        EVENTS_PERSISTED.labels(layer="bronze", symbol=sym_up).inc(len(records))
+        EVENTS_PERSISTED.labels(
+            layer="bronze",
+            venue=resolved_venue,
+            market_type=resolved_market,
+            symbol=sym_up,
+        ).inc(len(records))
+        local_root = getattr(self.backend, "root", None)
+        if local_root is not None:
+            record_storage_delta(local_root, "bronze", written_bytes)
         return {
             "key": key,
             "uri": self.backend.resolve_uri(key),
@@ -375,7 +383,15 @@ class MedallionStorageManager:
                 total_rows += len(clean_batch)
 
         BATCH_WRITE_LATENCY.labels(layer="silver").observe(time.perf_counter() - t0)
-        EVENTS_PERSISTED.labels(layer="silver", symbol=symbol).inc(total_rows)
+        EVENTS_PERSISTED.labels(
+            layer="silver",
+            venue=venue_low,
+            market_type=market_low,
+            symbol=symbol,
+        ).inc(total_rows)
+        local_root = getattr(self.backend, "root", None)
+        if local_root is not None:
+            record_storage_delta(local_root, "silver", sum(int(m["size_bytes"]) for m in file_metas))
         return {
             "records": total_rows,
             "files": written_files,
@@ -499,7 +515,15 @@ class MedallionStorageManager:
                 file_metas.append(meta)
 
         BATCH_WRITE_LATENCY.labels(layer="silver").observe(time.perf_counter() - t0)
-        EVENTS_PERSISTED.labels(layer="silver", symbol=symbol).inc(total_rows)
+        EVENTS_PERSISTED.labels(
+            layer="silver",
+            venue=venue_low,
+            market_type=market_low,
+            symbol=symbol,
+        ).inc(total_rows)
+        local_root = getattr(self.backend, "root", None)
+        if local_root is not None:
+            record_storage_delta(local_root, "silver", sum(int(m["size_bytes"]) for m in file_metas))
         return {
             "records": total_rows,
             "files": written_files,
@@ -775,7 +799,16 @@ class MedallionStorageManager:
 
         elapsed = time.perf_counter() - t0
         BATCH_WRITE_LATENCY.labels(layer="gold").observe(elapsed)
-        EVENTS_PERSISTED.labels(layer="gold", symbol=symbol).inc(len(analytics_df))
+        EVENTS_PERSISTED.labels(
+            layer="gold",
+            venue="binance",
+            market_type="spot",
+            symbol=symbol,
+        ).inc(len(analytics_df))
+        local_root = getattr(self.backend, "root", None)
+        if local_root is not None:
+            gold_bytes = sum(int(m["size_bytes"]) for m in [*analytics_metas, *feature_metas])
+            record_storage_delta(local_root, "gold", gold_bytes)
         return {
             "rows_in": len(df),
             "analytics_rows": len(analytics_df),

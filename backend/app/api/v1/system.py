@@ -1,12 +1,11 @@
 """System health, operational monitoring, and resource utilization API endpoints."""
 
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 import psutil
-from sqlalchemy import select, func, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import settings
@@ -17,17 +16,24 @@ from backend.app.core.metrics import (
     collect_resource_snapshot_async,
     update_active_freshness_from_db,
 )
-from backend.app.models.market import Kline, SyncCheckpoint
 from backend.app.models.forecast import ForecastRecord
+from backend.app.models.market import Kline, SyncCheckpoint
 from backend.app.models.ml_model import ModelRegistryEntry
+from backend.app.monitoring.collectors import ReliabilityMonitor, StreamingMetricsCollector
+from backend.app.monitoring.health_and_alerts import HealthAggregator
+from backend.app.monitoring.sampler import telemetry_sampler
+from backend.app.monitoring.service import alert_evaluator
+from backend.app.monitoring.storage_monitor import StorageMonitor
 from backend.app.schemas.system import (
+    CheckpointSummarySchema,
     DependencyCheckSchema,
     HealthStatusSchema,
     ResourceMetricsSchema,
     SystemStatusResponse,
-    CheckpointSummarySchema,
 )
+from backend.app.services.data_quality_service import DataQualityService
 from backend.app.storage import get_data_root
+from backend.app.storage.duckdb_engine import get_duckdb_stats
 from backend.app.streaming.runtime import stream_runtime
 from backend.app.streaming.telemetry import merge_worker_snapshots
 
@@ -120,7 +126,7 @@ async def health_check(db: AsyncSession = Depends(get_db)):
 
 @router.get("/system/status", response_model=SystemStatusResponse)
 async def system_status(db: AsyncSession = Depends(get_db)):
-    """Comprehensive readiness and operational state inspection."""
+    """Comprehensive readiness and real dependency-aggregated operational state inspection."""
     db_connected = False
     try:
         await db.execute(text("SELECT 1"))
@@ -128,15 +134,18 @@ async def system_status(db: AsyncSession = Depends(get_db)):
     except Exception:
         STAGE_FAILURES_TOTAL.labels(process="api", stage="system_status_db").inc()
         return SystemStatusResponse(
-            status="DEGRADED",
+            status="CRITICAL",
             version=settings.app_version,
             environment=settings.app_env,
             current_time=datetime.now(timezone.utc).isoformat(),
             database_connected=False,
+            streaming_enabled=settings.streaming.enabled,
             total_candles_stored=0,
             total_forecasts_generated=0,
             total_reconciled_forecasts=0,
             active_models_count=0,
+            active_alerts_count=1,
+            dependencies={"database": {"status": "CRITICAL", "detail": "Connectivity failed"}},
             checkpoints=[],
         )
 
@@ -154,16 +163,53 @@ async def system_status(db: AsyncSession = Depends(get_db)):
         await db.execute(select(SyncCheckpoint).order_by(SyncCheckpoint.symbol.asc()))
     ).scalars().all()
 
+    hb_summary = await _read_worker_heartbeats_safe()
+    snap = await collect_resource_snapshot_async(
+        data_dir=str(get_data_root()),
+        memory_budget_mb=settings.resources.total_memory_mb,
+        ttl_sec=float(settings.observability.storage_reconcile_interval_sec),
+    )
+    res_block = {"profile": settings.profile.value, "measured": snap, "workers": hb_summary}
+    stream_block = await StreamingMetricsCollector.collect(
+        throughput_eps=telemetry_sampler.latest_throughput_eps(),
+        hb_summary=hb_summary,
+    )
+    rel_block = await ReliabilityMonitor.collect(db)
+    storage_block = StorageMonitor.snapshot(data_dir=get_data_root())
+    try:
+        dq_overview = await DataQualityService.get_overview_metrics(db)
+    except Exception:
+        dq_overview = None
+
+    alerts = alert_evaluator.evaluate(
+        db_connected=db_connected,
+        resources=res_block,
+        streaming=stream_block,
+        storage=storage_block,
+        reliability=rel_block,
+        dq_overview=dq_overview,
+    )
+    agg = HealthAggregator.aggregate(
+        db_connected=db_connected,
+        resources=res_block,
+        streaming=stream_block,
+        reliability=rel_block,
+        alerts=alerts,
+    )
+
     return SystemStatusResponse(
-        status="OPERATIONAL",
+        status=agg["overall_status"],
         version=settings.app_version,
         environment=settings.app_env,
         current_time=datetime.now(timezone.utc).isoformat(),
         database_connected=db_connected,
+        streaming_enabled=settings.streaming.enabled,
         total_candles_stored=total_candles,
         total_forecasts_generated=total_forecasts,
         total_reconciled_forecasts=total_reconciled,
         active_models_count=active_models,
+        active_alerts_count=len(alerts),
+        dependencies=agg["dependencies"],
         checkpoints=[CheckpointSummarySchema.model_validate(cp) for cp in checkpoints],
     )
 
@@ -175,9 +221,11 @@ async def system_status(db: AsyncSession = Depends(get_db)):
 )
 async def system_resources(db: AsyncSession = Depends(get_db)) -> ResourceMetricsSchema:
     """Measure actual memory, CPU, disk usage off-event-loop and worker/broker utilization."""
+    data_root = get_data_root()
     snap = await collect_resource_snapshot_async(
-        data_dir=str(get_data_root()),
+        data_dir=str(data_root),
         memory_budget_mb=settings.resources.total_memory_mb,
+        ttl_sec=float(settings.observability.storage_reconcile_interval_sec),
     )
     try:
         await update_active_freshness_from_db(db)
@@ -186,6 +234,11 @@ async def system_resources(db: AsyncSession = Depends(get_db)) -> ResourceMetric
 
     stream_snap = await stream_runtime.status_snapshot()
     hb_summary = await _read_worker_heartbeats_safe()
+    streaming_full = await StreamingMetricsCollector.collect(
+        broker_info=stream_snap.get("broker"),
+        throughput_eps=telemetry_sampler.latest_throughput_eps(),
+        hb_summary=hb_summary,
+    )
 
     embedded = settings.streaming.embedded_in_api
     if embedded:
@@ -194,14 +247,24 @@ async def system_resources(db: AsyncSession = Depends(get_db)) -> ResourceMetric
             "broker_connected": bool(stream_snap["broker"].get("connected", False)),
             "broker_backend": stream_snap["broker"].get("backend"),
             "broker_messages": int(stream_snap["broker"].get("messages", 0)),
+            "broker_bytes": int(stream_snap["broker"].get("bytes", 0)),
             "total_consumer_lag": int(stream_snap["broker"].get("total_consumer_lag", 0)),
-            "ws_connected": bool(stream_snap["ingestor"].get("connected", False)),
-            "events_received": int(stream_snap["ingestor"].get("received_count", 0)),
+            "ws_connected": bool(
+                stream_snap["ingestor"].get("connected", False)
+                or any(s.get("connected") for s in stream_snap.get("hot_sources", []))
+            ),
+            "events_received": int(streaming_full.get("events_received", 0)),
             "events_published": int(stream_snap["producer"].get("published_count", 0)),
             "events_consumed": int(stream_snap["consumer"].get("consumed_count", 0)),
+            "events_persisted": int(streaming_full.get("events_persisted", 0)),
             "queue_depth": int(stream_snap["producer"].get("queue_depth", 0)),
             "backpressure_active": bool(stream_snap["producer"].get("backpressure_active", False)),
             "dlq_count": int(stream_snap["consumer"].get("dlq_count", 0)),
+            "ack_count": int(streaming_full["consumer"].get("ack_count", 0)),
+            "nak_count": int(streaming_full["consumer"].get("nak_count", 0)),
+            "reconnect_count": int(streaming_full.get("reconnect_count", 0)),
+            "rate_limit_count": int(streaming_full.get("rate_limit_count", 0)),
+            "throughput_eps": telemetry_sampler.latest_throughput_eps(),
         }
     else:
         stream_workers = [
@@ -215,14 +278,21 @@ async def system_resources(db: AsyncSession = Depends(get_db)) -> ResourceMetric
                 "broker_connected": bool(stream_snap["broker"].get("connected", False)),
                 "broker_backend": stream_snap["broker"].get("backend"),
                 "broker_messages": int(stream_snap["broker"].get("messages", 0)),
+                "broker_bytes": int(stream_snap["broker"].get("bytes", 0)),
                 "total_consumer_lag": int(stream_snap["broker"].get("total_consumer_lag", 0)),
                 "ws_connected": bool(sw_stats.get("ws_connected", False)),
                 "events_received": int(sw_stats.get("events_received", 0)),
                 "events_published": int(sw_stats.get("events_published", 0)),
                 "events_consumed": int(sw_stats.get("events_consumed", 0)),
+                "events_persisted": int(sw_stats.get("events_persisted", 0)),
                 "queue_depth": int(sw_stats.get("queue_depth", 0)),
                 "backpressure_active": bool(sw_stats.get("backpressure_active", False)),
                 "dlq_count": int(sw_stats.get("dlq_count", 0)),
+                "ack_count": int(sw_stats.get("ack_count", 0)),
+                "nak_count": int(sw_stats.get("nak_count", 0)),
+                "reconnect_count": int(sw_stats.get("reconnect_count", 0)),
+                "rate_limit_count": int(sw_stats.get("rate_limit_count", 0)),
+                "throughput_eps": None,
             }
         else:
             stream_summary = {
@@ -230,14 +300,21 @@ async def system_resources(db: AsyncSession = Depends(get_db)) -> ResourceMetric
                 "broker_connected": bool(stream_snap["broker"].get("connected", False)),
                 "broker_backend": stream_snap["broker"].get("backend"),
                 "broker_messages": int(stream_snap["broker"].get("messages", 0)),
+                "broker_bytes": int(stream_snap["broker"].get("bytes", 0)),
                 "total_consumer_lag": int(stream_snap["broker"].get("total_consumer_lag", 0)),
                 "ws_connected": False,
                 "events_received": 0,
                 "events_published": 0,
                 "events_consumed": 0,
+                "events_persisted": 0,
                 "queue_depth": 0,
                 "backpressure_active": False,
                 "dlq_count": 0,
+                "ack_count": 0,
+                "nak_count": 0,
+                "reconnect_count": 0,
+                "rate_limit_count": 0,
+                "throughput_eps": None,
             }
 
     return ResourceMetricsSchema(
@@ -257,5 +334,6 @@ async def system_resources(db: AsyncSession = Depends(get_db)) -> ResourceMetric
         },
         measured=snap,
         streaming=stream_summary,
+        duckdb=get_duckdb_stats(data_root=data_root),
         workers=hb_summary,
     )

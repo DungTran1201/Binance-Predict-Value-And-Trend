@@ -329,6 +329,18 @@ class ServingBridgeSettings(BaseModel):
     closed_bar_inference_queue_max: int = Field(default=32, ge=1, le=500)
 
 
+class ObservabilitySettings(BaseModel):
+    """Bounded telemetry sampling, incremental storage reconciliation, and alert SLA thresholds."""
+    ring_buffer_size: int = Field(default=360, ge=30, le=2000)
+    telemetry_sample_interval_sec: float = Field(default=10.0, ge=2.0, le=300.0)
+    telemetry_sql_interval_sec: float = Field(default=60.0, ge=10.0, le=3600.0)
+    telemetry_sql_max_rows: int = Field(default=1440, ge=60, le=20000)
+    telemetry_sql_retention_hours: int = Field(default=24, ge=1, le=720)
+    storage_reconcile_interval_sec: float = Field(default=60.0, ge=5.0, le=900.0)
+    freshness_warn_sec: float = Field(default=120.0, ge=10.0, le=3600.0)
+    freshness_crit_sec: float = Field(default=300.0, ge=30.0, le=7200.0)
+
+
 def _apply_section_fields(target: BaseModel, section: Any, key_map: Optional[Dict[str, str]] = None) -> None:
     """Safely apply matching dictionary keys onto a Pydantic sub-model."""
     if not isinstance(section, dict):
@@ -381,6 +393,7 @@ class Settings(BaseSettings):
     warehouse: WarehouseSettings = Field(default_factory=WarehouseSettings)
     hot_state: HotStateSettings = Field(default_factory=HotStateSettings)
     serving: ServingBridgeSettings = Field(default_factory=ServingBridgeSettings)
+    observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
 
     model_config = SettingsConfigDict(
         env_file=".env",

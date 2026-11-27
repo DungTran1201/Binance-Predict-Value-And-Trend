@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core.config import settings
 from backend.app.core.logging import get_logger, PerformanceLogger
+from backend.app.core.metrics import RATE_LIMIT_EVENTS_TOTAL, RECOVERY_EVENTS_TOTAL
 from backend.app.models.market import Kline, Symbol, SyncCheckpoint
 from backend.app.schemas.events import infer_base_quote
 from backend.app.storage.medallion import (
@@ -114,6 +115,7 @@ class BinanceSyncService:
                     if resp.status_code == 200:
                         return resp.json()
                     if resp.status_code == 429:
+                        RATE_LIMIT_EVENTS_TOTAL.labels(venue="binance", endpoint=label).inc()
                         sleep_time = (2 ** attempt) + random.uniform(1.0, 3.0)
                         logger.warning(f"Rate limited by Binance (429) on {label}. Backing off {sleep_time:.2f}s")
                         await asyncio.sleep(sleep_time)

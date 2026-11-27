@@ -15,12 +15,16 @@ from backend.app.core.config import settings
 from backend.app.core.database import AsyncSessionLocal
 from backend.app.core.logging import get_logger
 from backend.app.core.metrics import (
+    BROKER_ACKS_TOTAL,
     CONSUMER_LAG,
     DATA_FRESHNESS_SECONDS,
     DLQ_EVENTS,
     EVENTS_CONSUMED,
     PROCESSING_FAILURES,
     PROCESSING_LATENCY,
+    RECOVERY_EVENTS_TOTAL,
+    SQL_COMMIT_FAILURES_TOTAL,
+    record_venue_event_time,
 )
 from backend.app.models.governance import DeadLetterEvent, ProcessedEvent, StreamCheckpoint
 from backend.app.models.lake import BatchLedger
@@ -135,9 +139,15 @@ class MedallionStreamConsumer:
         self.consumed_count = 0
         self.dedup_skipped_count = 0
         self.flushed_batches_count = 0
+        self.ack_count = 0
+        self.nak_count = 0
+        self.commit_failure_count = 0
+        self.replay_count = 0
         self.dlq_count = 0
         self.last_seq = 0
         self.last_flush_at: Optional[datetime] = None
+        self.last_commit_at: Optional[datetime] = None
+        self.last_recovery_at: Optional[datetime] = None
         self.last_batch_state: str = "IDLE"
 
     async def _ensure_subscription(self) -> PullSubscription:
@@ -249,10 +259,24 @@ class MedallionStreamConsumer:
             or self._buffer_bytes >= max_bytes
         )
 
-    async def _route_to_dlq(self, msg: BrokerMessage, symbol: str, stream_type: str, reason: str) -> None:
+    async def _route_to_dlq(
+        self,
+        msg: BrokerMessage,
+        symbol: str,
+        stream_type: str,
+        reason: str,
+        venue: str = "binance",
+        market_type: str = "spot",
+    ) -> None:
         """Quarantine poison/exhausted message; TERM only if at least one durable DLQ sink succeeds (REQ-DP-DEL-03)."""
         self.dlq_count += 1
-        DLQ_EVENTS.labels(stream=stream_type, symbol=symbol, reason="consumer_error").inc()
+        DLQ_EVENTS.labels(
+            venue=venue,
+            market_type=market_type,
+            stream=stream_type,
+            symbol=symbol,
+            reason="consumer_error",
+        ).inc()
         broker_dlq_ok = False
         db_dlq_ok = False
 
@@ -286,6 +310,7 @@ class MedallionStreamConsumer:
         if broker_dlq_ok or db_dlq_ok:
             self.last_batch_state = "QUARANTINED_DLQ"
             await msg.term()
+            BROKER_ACKS_TOTAL.labels(consumer=self.durable_name, status="term").inc()
         else:
             self.last_batch_state = "NAK_RETRY"
             PROCESSING_FAILURES.labels(stage="dlq_persistence").inc()
@@ -361,7 +386,12 @@ class MedallionStreamConsumer:
             "event_type": evt.event_type,
         })
         self.consumed_count += 1
-        EVENTS_CONSUMED.labels(consumer=self.durable_name, symbol=evt.symbol).inc()
+        EVENTS_CONSUMED.labels(
+            consumer=self.durable_name,
+            venue=evt_venue,
+            market_type=evt_market,
+            symbol=evt.symbol,
+        ).inc()
 
         # Attach broker stream_seq & canonical subject for monotonic StreamCheckpoint accounting
         staged_raw = dict(raw_obj)
@@ -375,9 +405,7 @@ class MedallionStreamConsumer:
         if self.telemetry:
             self.telemetry.record_stage("consumer_handle", (t_cons_done - t0) * 1000.0)
 
-        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-        freshness_sec = max(0.0, (now_naive - evt.event_time).total_seconds())
-        DATA_FRESHNESS_SECONDS.labels(symbol=evt.symbol, stream=evt.event_type).set(freshness_sec)
+        record_venue_event_time(evt_venue, evt_market, evt.symbol, evt.event_type, evt.event_time)
 
         # Update real-time incremental analytics state & Silver buffers (isolated by venue/market/instrument)
         t_ana0 = time.perf_counter()
@@ -766,11 +794,14 @@ class MedallionStreamConsumer:
                     self._schedule_closed_callback(closed_evt)
 
                 # 4. Explicitly ACK only AFTER durable storage & DB commit succeed
+                self.last_commit_at = datetime.now(timezone.utc).replace(tzinfo=None)
                 acked_idx = 0
                 try:
                     for idx, m in enumerate(ack_msgs):
                         acked_idx = idx
                         await m.ack()
+                        self.ack_count += 1
+                        BROKER_ACKS_TOTAL.labels(consumer=self.durable_name, status="ack").inc()
                     self.last_batch_state = "ACKED"
                 except Exception as ack_exc:
                     # SQL ALREADY COMMITTED: never route committed messages to DLQ or term()
@@ -783,6 +814,8 @@ class MedallionStreamConsumer:
                     for m in ack_msgs[acked_idx:]:
                         try:
                             await m.nak(delay=2.0)
+                            self.nak_count += 1
+                            BROKER_ACKS_TOTAL.labels(consumer=self.durable_name, status="nak").inc()
                         except Exception:
                             pass
 
@@ -803,6 +836,10 @@ class MedallionStreamConsumer:
                 if self.telemetry:
                     self.telemetry.record_stage_error("medallion_flush")
                 PROCESSING_FAILURES.labels(stage="microbatch_flush").inc()
+                if not sql_committed:
+                    self.commit_failure_count += 1
+                    SQL_COMMIT_FAILURES_TOTAL.labels(component="stream_consumer").inc()
+                    RECOVERY_EVENTS_TOTAL.labels(operation="file_rollback", status="executed").inc()
                 # Roll back newly staged Bronze/Silver files if SQL commit failed so old files remain intact & no orphans linger
                 if not sql_committed and newly_written_files:
                     def _rollback_staged_files():
@@ -824,6 +861,8 @@ class MedallionStreamConsumer:
                         else:
                             self.last_batch_state = "NAK_RETRY"
                             await m.nak(delay=2.0)
+                            self.nak_count += 1
+                            BROKER_ACKS_TOTAL.labels(consumer=self.durable_name, status="nak").inc()
                     except Exception:
                         pass
                 raise
@@ -1004,6 +1043,9 @@ class MedallionStreamConsumer:
             replayed += 1
         if replayed > 0:
             await db.commit()
+            self.replay_count += replayed
+            self.last_recovery_at = now
+            RECOVERY_EVENTS_TOTAL.labels(operation="dlq_replay", status="success").inc(replayed)
         return replayed
 
     def stats(self) -> Dict[str, Any]:
@@ -1012,9 +1054,15 @@ class MedallionStreamConsumer:
             "consumed_count": self.consumed_count,
             "dedup_skipped_count": self.dedup_skipped_count,
             "flushed_batches_count": self.flushed_batches_count,
+            "ack_count": self.ack_count,
+            "nak_count": self.nak_count,
+            "commit_failure_count": self.commit_failure_count,
+            "replay_count": self.replay_count,
             "dlq_count": self.dlq_count,
             "last_seq": self.last_seq,
             "last_batch_state": self.last_batch_state,
             "pending_buffer_records": sum(len(v) for v in self._bronze_buf.values()),
             "last_flush_at": self.last_flush_at.isoformat() if self.last_flush_at else None,
+            "last_commit_at": self.last_commit_at.isoformat() if self.last_commit_at else None,
+            "last_recovery_at": self.last_recovery_at.isoformat() if self.last_recovery_at else None,
         }

@@ -11,7 +11,14 @@ import websockets
 from backend.app.core.config import settings
 from backend.app.core.database import AsyncSessionLocal
 from backend.app.core.logging import get_logger
-from backend.app.core.metrics import DLQ_EVENTS, EVENTS_RECEIVED, PROCESSING_FAILURES
+from backend.app.core.security import build_tls_ssl_context
+from backend.app.core.metrics import (
+    DLQ_EVENTS,
+    EVENTS_RECEIVED,
+    PROCESSING_FAILURES,
+    RECONNECTS_TOTAL,
+    record_venue_event_time,
+)
 from backend.app.models.governance import DeadLetterEvent
 from backend.app.streaming.normalizer import (
     NormalizationError,
@@ -66,6 +73,7 @@ class BinanceWebSocketIngestor:
         self.received_count = 0
         self.malformed_count = 0
         self.reconnect_count = 0
+        self.rate_limit_count = 0
         self.last_event_time: Optional[datetime] = None
         self.last_error: Optional[str] = None
 
@@ -98,7 +106,13 @@ class BinanceWebSocketIngestor:
 
     async def _record_malformed(self, raw_text: str, reason: str) -> None:
         self.malformed_count += 1
-        DLQ_EVENTS.labels(stream="ws_ingest", symbol="UNKNOWN", reason="normalization").inc()
+        DLQ_EVENTS.labels(
+            venue="binance",
+            market_type="spot",
+            stream="ws_ingest",
+            symbol="UNKNOWN",
+            reason="normalization",
+        ).inc()
         try:
             async with AsyncSessionLocal() as db:
                 db.add(DeadLetterEvent(
@@ -128,8 +142,10 @@ class BinanceWebSocketIngestor:
             attempt += 1
             try:
                 logger.info(f"Connecting to Binance WS ({len(self.symbols)} symbols, streams={self.streams})...")
+                ssl_ctx = build_tls_ssl_context() if url.startswith("wss://") else None
                 async with websockets.connect(
                     url,
+                    ssl=ssl_ctx,
                     open_timeout=10,
                     ping_interval=20,
                     ping_timeout=20,
@@ -178,7 +194,13 @@ class BinanceWebSocketIngestor:
 
                         self.received_count += 1
                         self.last_event_time = ing_ts
-                        EVENTS_RECEIVED.labels(stream=event.event_type, symbol=event.symbol).inc()
+                        EVENTS_RECEIVED.labels(
+                            venue=event.venue,
+                            market_type=event.market_type,
+                            stream=event.event_type,
+                            symbol=event.symbol,
+                        ).inc()
+                        record_venue_event_time(event.venue, event.market_type, event.symbol, event.event_type, event.event_time)
 
                         await self.producer.enqueue(
                             subject=subject,
@@ -186,12 +208,15 @@ class BinanceWebSocketIngestor:
                             msg_id=event.event_id,
                             symbol=event.symbol,
                             stream_label=event.event_type,
+                            venue=event.venue,
+                            market_type=event.market_type,
                         )
                 # Loop ended cleanly (e.g. remote/simulated WS close frame)
                 if self._running:
                     self.connected = False
                     self._ws = None
                     self.reconnect_count += 1
+                    RECONNECTS_TOTAL.labels(venue="binance", source="binance_ws").inc()
                     logger.warning("Binance WS closed cleanly; scheduling reconnect...")
                     await asyncio.sleep(min(backoff, settings.streaming.reconnect_max_sec))
             except asyncio.CancelledError:
@@ -200,6 +225,7 @@ class BinanceWebSocketIngestor:
                 self.connected = False
                 self._ws = None
                 self.reconnect_count += 1
+                RECONNECTS_TOTAL.labels(venue="binance", source="binance_ws").inc()
                 self.last_error = str(exc)
                 PROCESSING_FAILURES.labels(stage="binance_ws").inc()
                 jitter = random.uniform(0.1, 0.7)
@@ -223,6 +249,8 @@ class BinanceWebSocketIngestor:
 
     def stats(self) -> Dict[str, Any]:
         return {
+            "venue": "binance",
+            "market_type": "spot",
             "connected": self.connected,
             "endpoint": self.active_endpoint,
             "symbols": self.symbols,
@@ -230,6 +258,7 @@ class BinanceWebSocketIngestor:
             "received_count": self.received_count,
             "malformed_count": self.malformed_count,
             "reconnect_count": self.reconnect_count,
+            "rate_limit_count": self.rate_limit_count,
             "last_event_time": self.last_event_time.isoformat() if self.last_event_time else None,
             "last_error": self.last_error,
         }

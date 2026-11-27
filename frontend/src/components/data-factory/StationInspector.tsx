@@ -37,24 +37,26 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
   const findHotSource = (sourceId: string) => hotSources.find((s) => s.source_id === sourceId) || {};
   const btcLive = liveSymbols.BTCUSDT || Object.values(liveSymbols)[0];
 
-  // Determine runtime status based on real telemetry
-  let statusBadge = { label: 'ONLINE', color: '#0ECB81', bg: 'rgba(14, 203, 129, 0.15)' };
-  if (station.id === 'st_01b_futures_mark') {
+  // Determine runtime status strictly from real telemetry (no hardcoded ONLINE fallback)
+  let statusBadge = { label: 'HEALTHY', color: '#0ECB81', bg: 'rgba(14, 203, 129, 0.15)' };
+  if (Object.keys(streamStatus || {}).length === 0) {
+    statusBadge = { label: 'UNAVAILABLE', color: '#848E9C', bg: 'rgba(132, 142, 156, 0.15)' };
+  } else if (station.id === 'st_01b_futures_mark') {
     const fut = findHotSource('binance_futures_ws');
     if (fut.connected === false) {
-      statusBadge = { label: 'RECONNECTING', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
+      statusBadge = { label: fut.reconnect_count > 0 ? 'RECOVERING' : 'DEGRADED', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
     }
   } else if (station.id === 'st_01c_coinbase_ticker') {
     const cb = findHotSource('coinbase_ws');
     if (cb.connected === false) {
-      statusBadge = { label: 'RECONNECTING', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
+      statusBadge = { label: cb.reconnect_count > 0 ? 'RECOVERING' : 'DEGRADED', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
     }
   } else if (!wsConnected && station.category === 'INGEST') {
-    statusBadge = { label: 'DISCONNECTED', color: '#F6465D', bg: 'rgba(246, 70, 93, 0.15)' };
+    statusBadge = { label: ingestor.reconnect_count > 0 ? 'RECOVERING' : 'DISCONNECTED', color: '#F6465D', bg: 'rgba(246, 70, 93, 0.15)' };
   } else if (producer.backpressure_active && (station.category === 'BROKER' || station.category === 'INGEST')) {
     statusBadge = { label: 'BACKPRESSURE', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
   } else if (station.category === 'BROKER' && !broker.connected) {
-    statusBadge = { label: 'DISCONNECTED', color: '#F6465D', bg: 'rgba(246, 70, 93, 0.15)' };
+    statusBadge = { label: 'CRITICAL', color: '#F6465D', bg: 'rgba(246, 70, 93, 0.15)' };
   }
 
   const handleFlush = async () => {
@@ -163,34 +165,35 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
         );
       }
 
-      case 'st_02_normalize':
+      case 'st_02_normalize': {
         const normNode = nodes.normalize || {};
         return (
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">Validation Latency</span>
               <span className="val" style={{ color: '#00D8FF' }}>
-                {normNode.last_duration_ms !== undefined ? `${normNode.last_duration_ms.toFixed(3)} ms` : '< 0.05 ms'}
+                {normNode.last_ms != null ? `${Number(normNode.last_ms).toFixed(3)} ms` : '—'}
               </span>
             </div>
             <div className="metric-box">
               <span className="lbl">P95 Parse Time</span>
               <span className="val">
-                {normNode.p95_duration_ms !== undefined ? `${normNode.p95_duration_ms.toFixed(3)} ms` : '~0.08 ms'}
+                {normNode.p95_ms != null ? `${Number(normNode.p95_ms).toFixed(3)} ms` : '—'}
               </span>
             </div>
             <div className="metric-box">
               <span className="lbl">Canonical Schema</span>
-              <span className="val">v3.0.0 Strictly Typed</span>
+              <span className="val">v1.2.0 Multi-Venue</span>
             </div>
             <div className="metric-box">
-              <span className="lbl">Malformed Discarded</span>
-              <span className="val" style={{ color: producer.dlq_count > 0 ? '#FCD535' : '#0ECB81' }}>
-                {producer.dlq_count || 0}
+              <span className="lbl">Malformed Quarantined</span>
+              <span className="val" style={{ color: (consumer.dlq_count ?? 0) > 0 ? '#FCD535' : '#0ECB81' }}>
+                {consumer.dlq_count ?? '—'}
               </span>
             </div>
           </div>
         );
+      }
 
       case 'st_03_broker':
         return (
@@ -243,44 +246,46 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
           </div>
         );
 
-      case 'st_05_medallion':
+      case 'st_05_medallion': {
+        const stMb = resources?.measured?.storage_mb || {};
         return (
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">Bronze Raw (zstd)</span>
               <span className="val">
-                {resources?.bronze_disk_mb ? `${resources.bronze_disk_mb.toFixed(2)} MB` : 'Active partition'}
+                {stMb.bronze != null ? `${Number(stMb.bronze).toFixed(2)} MB` : '—'}
               </span>
             </div>
             <div className="metric-box">
               <span className="lbl">Silver Parquet</span>
               <span className="val">
-                {resources?.silver_disk_mb ? `${resources.silver_disk_mb.toFixed(2)} MB` : 'Deduplicated OHLCV'}
+                {stMb.silver != null ? `${Number(stMb.silver).toFixed(2)} MB` : '—'}
               </span>
             </div>
             <div className="metric-box">
               <span className="lbl">Gold Parquet Marts</span>
               <span className="val">
-                {resources?.gold_disk_mb ? `${resources.gold_disk_mb.toFixed(2)} MB` : 'Curated Analytics'}
+                {stMb.gold != null ? `${Number(stMb.gold).toFixed(2)} MB` : '—'}
               </span>
             </div>
             <div className="metric-box">
-              <span className="lbl">Data Quality Gate</span>
+              <span className="lbl">Dedup Skipped / WAL</span>
               <span className="val" style={{ color: '#0ECB81' }}>
-                10 Automated Rules
+                {consumer.dedup_skipped_count ?? 0} / {stMb.metadata_wal != null ? `${Number(stMb.metadata_wal).toFixed(2)} MB` : '—'}
               </span>
             </div>
           </div>
         );
+      }
 
-      case 'st_06_intelligence':
+      case 'st_06_intelligence': {
         const anaNode = nodes.incremental_analytics || {};
         return (
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">Indicator Latency</span>
               <span className="val" style={{ color: '#00D8FF' }}>
-                {anaNode.last_duration_ms !== undefined ? `${anaNode.last_duration_ms.toFixed(3)} ms` : '< 0.1 ms'}
+                {anaNode.last_ms != null ? `${Number(anaNode.last_ms).toFixed(3)} ms` : '—'}
               </span>
             </div>
             <div className="metric-box">
@@ -288,8 +293,8 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
               <span className="val">O(1) Rolling Stream</span>
             </div>
             <div className="metric-box">
-              <span className="lbl">Calculated Metrics</span>
-              <span className="val">15 Metrics (RSI, ATR, VaR...)</span>
+              <span className="lbl">Tracked States</span>
+              <span className="val">{anaNode.meta?.symbols_tracked ?? '—'}</span>
             </div>
             <div className="metric-box">
               <span className="lbl">ML Feature Vectors</span>
@@ -297,48 +302,60 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
             </div>
           </div>
         );
+      }
 
-      case 'st_07_warehouse':
+      case 'st_07_warehouse': {
+        const duck = resources?.duckdb || {};
+        const duckLimit = duck.memory_limit || resources?.limits?.duckdb_memory_limit || '—';
         return (
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">Warehouse Engine</span>
-              <span className="val">DuckDB In-Memory + Parquet</span>
+              <span className="val">DuckDB ({duck.threads ?? resources?.limits?.duckdb_threads ?? '—'} threads)</span>
             </div>
             <div className="metric-box">
               <span className="lbl">Memory Limit</span>
-              <span className="val">128 MB (Lite Capped)</span>
+              <span className="val">{duckLimit}</span>
             </div>
             <div className="metric-box">
-              <span className="lbl">Query Performance</span>
-              <span className="val">&lt; 40 ms Columnar Scan</span>
+              <span className="lbl">Last Columnar Query</span>
+              <span className="val">
+                {duck.last_query_ms != null ? `${Number(duck.last_query_ms).toFixed(2)} ms` : 'No queries yet'}
+              </span>
             </div>
             <div className="metric-box">
-              <span className="lbl">Pipeline Type</span>
+              <span className="lbl">Warehouse Storage</span>
               <span className="val" style={{ color: '#F59E0B' }}>
-                Asynchronous Batch ETL
+                {resources?.measured?.storage_mb?.warehouse != null
+                  ? `${Number(resources.measured.storage_mb.warehouse).toFixed(2)} MB`
+                  : '—'}
               </span>
             </div>
           </div>
         );
+      }
 
-      case 'st_08_serving':
+      case 'st_08_serving': {
         const wsNode = nodes.ws_gateway || {};
         return (
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">WS Hub Interval</span>
-              <span className="val">100 ms Coalesced Frames</span>
+              <span className="val">
+                {resources?.limits?.ws_coalesce_interval_ms != null
+                  ? `${resources.limits.ws_coalesce_interval_ms} ms Coalesced`
+                  : 'Coalesced Frames'}
+              </span>
             </div>
             <div className="metric-box">
               <span className="lbl">Gateway Dispatch Time</span>
               <span className="val" style={{ color: '#EC4899' }}>
-                {wsNode.last_duration_ms !== undefined ? `${wsNode.last_duration_ms.toFixed(3)} ms` : '~0.3 ms'}
+                {wsNode.last_ms != null ? `${Number(wsNode.last_ms).toFixed(3)} ms` : '—'}
               </span>
             </div>
             <div className="metric-box">
-              <span className="lbl">REST API Endpoints</span>
-              <span className="val">38 Endpoints + /metrics</span>
+              <span className="lbl">Active WS Clients</span>
+              <span className="val">{streamStatus.ws_clients ?? wsNode.meta?.ws_clients ?? '—'}</span>
             </div>
             <div className="metric-box">
               <span className="lbl">Serving Mode</span>
@@ -346,6 +363,7 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
             </div>
           </div>
         );
+      }
 
       default:
         return null;

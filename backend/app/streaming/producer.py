@@ -26,6 +26,8 @@ class QueuedEvent:
     msg_id: str
     symbol: str
     stream_label: str
+    venue: str = "binance"
+    market_type: str = "spot"
     enqueued_mono: float = field(default_factory=time.perf_counter)
 
 
@@ -107,6 +109,8 @@ class BoundedEventProducer:
         msg_id: str,
         symbol: str,
         stream_label: str,
+        venue: str = "binance",
+        market_type: str = "spot",
     ) -> None:
         """Enqueue event; applies backpressure (awaits drain) instead of dropping events."""
         qsize = self._queue.qsize()
@@ -135,6 +139,8 @@ class BoundedEventProducer:
                 msg_id=msg_id,
                 symbol=symbol,
                 stream_label=stream_label,
+                venue=venue,
+                market_type=market_type,
             )
         )
         QUEUE_DEPTH.labels(queue="ingestion_outbound").set(self._queue.qsize())
@@ -165,7 +171,12 @@ class BoundedEventProducer:
                     if self.telemetry:
                         self.telemetry.record_stage("nats_broker", (time.perf_counter() - t_pub0) * 1000.0)
                     self.published_count += 1
-                    EVENTS_PUBLISHED.labels(stream=item.stream_label, symbol=item.symbol).inc()
+                    EVENTS_PUBLISHED.labels(
+                        venue=item.venue,
+                        market_type=item.market_type,
+                        stream=item.stream_label,
+                        symbol=item.symbol,
+                    ).inc()
                     published = True
                     backoff = 0.5
                 except asyncio.CancelledError:

@@ -252,16 +252,28 @@ flowchart TD
     Fail4["Malformed Event Payload"] -->|MaxDeliver Reached| DLQ["Dead-Letter Store + Alert Metric"]
 ```
 
+### 2.13 System Observability & Health Aggregation
+```mermaid
+flowchart LR
+    Col["Resource, Storage, Streaming, Reliability & DQ Collectors"] --> Ring["Bounded Ring Buffer (<= 360)"]
+    Col --> Eval["Alert Evaluator (INFO/WARNING/CRITICAL) & Health Aggregator"]
+    Col -->|Coarse 60s Sampler| SQLHist["SQL telemetry_samples (<= 1,440 rows)"]
+    Ring & Eval & SQLHist --> API["/api/v1/monitoring/* + /api/v1/system/* + /metrics"]
+    API --> UI["SystemOperationsView (6 Workspaces)"]
+```
+
+Detailed specifications, Prometheus metrics catalog, alert thresholds, and Operations Center IA live in [monitoring-and-alerting-spec.md](../data-plane/80-operations/monitoring-and-alerting-spec.md) and [observability-dashboard-spec.md](../data-plane/80-operations/observability-dashboard-spec.md).
+
 ---
 
 ## 3. Streaming, Storage, Resource & Security Policies
 
 ### Streaming Semantics
-- **Event Time (`event_time`)**: Exchange candle open/close or trade timestamp (`T` / `E` from Binance), stored in UTC.
+- **Event Time (`event_time`)**: Exchange candle open/close or trade timestamp (`T` / `E` / Coinbase ISO time), stored in UTC.
 - **Ingestion Time (`ingestion_time`)**: UTC timestamp recorded when the WS/REST connector receives the frame.
 - **Processing Time (`processing_time`)**: UTC timestamp recorded when a consumer processes/persists the record.
-- **Partition Key**: `symbol` (for NATS subject sharding `market.<stream>.<symbol>`) and `(source, event_type, dt, symbol)` for Parquet paths.
-- **Watermark & Late Events**: Per-symbol high-watermark tracks latest closed `open_time`. If a late/corrected closed candle arrives (`open_time <= watermark`), consumers upsert idempotently (`(symbol, timeframe, open_time)`), rewrite the affected daily Silver partition, mark Gold mart stale for recomputation, and log a late-event metric.
+- **Partition Key**: Multi-venue NATS subject sharding `market.<type>.<venue>.<market_type>.[<tf>.]<instrument_id>` and `(venue, market_type, stream/event_type, dt, instrument_id)` for Bronze/Silver paths.
+- **Watermark & Late Events**: Per-instrument high-watermark tracks latest closed `open_time`. If a late/corrected closed candle arrives (`open_time <= watermark`), consumers upsert idempotently (`(venue, market_type, instrument_id, timeframe, open_time)`), rewrite the affected daily Silver partition, mark Gold mart stale for recomputation, and log a late-event metric.
 
 ### Security Architecture
 - No Binance API keys required (public market data only).

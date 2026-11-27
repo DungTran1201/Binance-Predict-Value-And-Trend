@@ -202,6 +202,21 @@ class StreamPlatformRuntime:
                         "updated_at": datetime.now(timezone.utc).isoformat(),
                     })
 
+                # Background storage reconciliation off event loop (avoids heavy scans on API requests)
+                reconcile_every = max(10, int(settings.observability.storage_reconcile_interval_sec))
+                if cycle == 0 or cycle % reconcile_every == 0:
+                    from backend.app.monitoring.storage_monitor import StorageMonitor
+
+                    await StorageMonitor.reconcile_async(force=True)
+
+                # Bounded in-memory telemetry sample & coarse SQL downsampling
+                sample_every = max(2, int(settings.observability.telemetry_sample_interval_sec))
+                if cycle == 0 or cycle % sample_every == 0:
+                    from backend.app.monitoring.service import MonitoringService
+
+                    async with AsyncSessionLocal() as obs_db:
+                        await MonitoringService.build_overview(obs_db, record_history=True)
+
                 # Every ~10 minutes (600 x 1s), run retention enforcement off event loop
                 if cycle > 0 and cycle % 600 == 0:
                     await asyncio.to_thread(GovernanceService.enforce_retention)

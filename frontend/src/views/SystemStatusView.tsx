@@ -120,8 +120,14 @@ export const SystemStatusView: React.FC = () => {
             <span className="kpi-label">Operational Profile</span>
             <Server size={16} color="var(--accent-cyan)" />
           </div>
-          <div className="kpi-value" style={{ color: status?.status === 'OPERATIONAL' ? 'var(--semantic-green)' : 'var(--semantic-red)' }}>
-            {status?.status || 'UNKNOWN'}
+          <div className="kpi-value" style={{
+            color: status?.status === 'HEALTHY'
+              ? 'var(--semantic-green)'
+              : status?.status === 'DEGRADED' || status?.status === 'STALE' || status?.status === 'RECOVERING'
+                ? 'var(--accent-yellow)'
+                : 'var(--semantic-red)'
+          }}>
+            {status?.status || 'UNAVAILABLE'}
           </div>
           <div className="kpi-subtext">
             Profile: <strong>{resources?.profile?.toUpperCase() || '—'}</strong> • v{status?.version}

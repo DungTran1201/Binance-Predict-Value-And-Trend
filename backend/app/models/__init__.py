@@ -23,6 +23,7 @@ from backend.app.models.workflow import (
     WorkflowTask,
     WorkflowSchedule,
 )
+from backend.app.models.observability import TelemetrySample
 
 __all__ = [
     "Symbol",
@@ -47,4 +48,5 @@ __all__ = [
     "WorkflowRun",
     "WorkflowTask",
     "WorkflowSchedule",
+    "TelemetrySample",
 ]

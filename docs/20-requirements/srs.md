@@ -54,6 +54,7 @@
 - **FR-APP-02:** Expose a WebSocket Gateway (`/api/v1/ws/market`) pushing coalesced, bounded updates (ticker, latest kline, incremental indicators, stream metrics) without per-tick flooding.
 - **FR-APP-03:** Provide a cohesive React + TypeScript UI covering: Data Operations Overview, Live Market Monitor, Data Explorer (Catalog & Preview & Export), Data Quality & Lineage, Pipeline Observatory, Financial & Risk Analytics, Prediction Studio, Forecast History, Model Lab, and System Health.
 - **FR-APP-04:** Never coerce missing/unavailable/stale values to `$0.00` or `0.0%`; render explicit loading, empty, stale, backpressure, and error states with retry actions.
+- **FR-APP-05 (Operations & Observability Center):** Provide a unified multi-workspace Operations Dashboard (`Overview`, `Resources`, `Streaming & Exchange`, `Storage & Lakehouse`, `Reliability & Recovery`, `Alerts & Data Quality`) exposing real dependency-derived health states (`HEALTHY`, `DEGRADED`, `CRITICAL`, `RECOVERING`, `STALE`, `UNAVAILABLE`), bounded telemetry history, multi-venue metrics/checkpoints, persistent dedup/batch manifest/DLQ/recovery tracking, and alert classification (`INFO`, `WARNING`, `CRITICAL`) without running heavy full-lake scans on API request paths.
 
 ---
 
@@ -65,6 +66,6 @@
 - **NFR-PERF-01 (No Event-Loop Blocking):** CPU-intensive Pandas/DuckDB/Scikit-learn work offloaded via `asyncio.to_thread` or dedicated worker process.
 - **NFR-REL-01 (Idempotency & Recovery):** Replaying identical JetStream sequences or re-running REST backfills yields zero duplicate records.
 - **NFR-SEC-01 (Input & Error Hygiene):** Strict allowlist validation on symbol/timeframe/dataset/limits; zero raw stack traces, filesystem paths, or secrets returned to HTTP/WS clients; security headers enabled.
-- **NFR-OBS-01 (Observability):** Structured JSON/key-value logging, Prometheus `/metrics`, `psutil` process CPU/RAM/disk telemetry, NATS stream/consumer lag, freshness timestamps, and DQ pass rates.
+- **NFR-OBS-01 (Observability):** Structured JSON/key-value logging, Prometheus `/metrics` with bounded multi-venue labels (`venue`, `market_type`, `symbol`), `psutil` process/host CPU/RAM/disk telemetry, incremental storage accounting, NATS stream/consumer lag/ACK/NAK, freshness timestamps, bounded ring-buffer + retention-capped SQL telemetry history, and automated threshold alert evaluation.
 - **NFR-DEP-01 (Reproducible Startup):** Clean single-command native scripts for `LITE`/`STANDARD` + `docker-compose.yml` with `lite`, `standard`, `extended` profiles and Alembic schema migrations.
 

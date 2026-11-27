@@ -36,8 +36,15 @@ const parseHash = (): RouteState => {
   if (raw === 'overview' || raw === 'factory' || !raw) return { primary: 'factory' };
   if (raw === 'live' || raw === 'terminal' || raw === 'analytics') return { primary: 'terminal' };
   if (raw === 'models' || raw === 'studio' || raw === 'history') return { primary: 'models' };
-  if (raw === 'quality' || raw === 'explorer' || raw === 'pipelines' || raw === 'system' || raw === 'operations') {
-    const opTab = (['quality', 'explorer', 'pipelines', 'system'].includes(raw) ? raw : 'quality') as OperationsTab;
+  if (['quality', 'explorer', 'pipelines', 'system', 'operations', 'overview', 'resources', 'streaming', 'storage', 'reliability', 'alerts'].includes(raw)) {
+    const legacyToWorkspace: Record<string, OperationsTab> = {
+      quality: 'alerts',
+      explorer: 'storage',
+      pipelines: 'streaming',
+      system: 'overview',
+      operations: 'overview'
+    };
+    const opTab = (legacyToWorkspace[raw] || raw) as OperationsTab;
     return { primary: 'operations', operationsTab: opTab };
   }
   return { primary: 'factory' };
@@ -64,11 +71,11 @@ export const AppContent: React.FC = () => {
   const checkStatus = async () => {
     try {
       const res: SystemStatus = await api.getSystemStatus();
-      if (res.database_connected && res.status === 'OPERATIONAL') {
+      if (res.database_connected && ['HEALTHY', 'DEGRADED', 'RECOVERING', 'STALE'].includes(res.status)) {
         if (res.total_candles_stored > 0) {
           setSystemState({
-            status: 'ONLINE',
-            label: 'ENGINE ONLINE',
+            status: res.status === 'HEALTHY' ? 'ONLINE' : 'AWAITING_DATA',
+            label: res.status === 'HEALTHY' ? 'SYSTEM HEALTHY' : res.status,
             details: `${res.total_candles_stored.toLocaleString()} candles • ${res.active_models_count} active models`,
             candleCount: res.total_candles_stored,
             modelsCount: res.active_models_count
@@ -85,8 +92,8 @@ export const AppContent: React.FC = () => {
       } else {
         setSystemState({
           status: 'OFFLINE',
-          label: 'DEGRADED',
-          details: 'Backend is operating in degraded state.',
+          label: res.status || 'CRITICAL',
+          details: 'Core dependency check failed or critical alert active.',
           candleCount: 0,
           modelsCount: 0
         });

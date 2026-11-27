@@ -1,10 +1,17 @@
 """Security and boundary validation utilities."""
 
 import secrets
+import ssl
 from typing import Optional
+import certifi
 from fastapi import Header, HTTPException, status
 
 from backend.app.core.config import settings
+
+
+def build_tls_ssl_context() -> ssl.SSLContext:
+    """Create a strict TLS SSLContext backed by certifi's CA bundle for cross-platform wss://."""
+    return ssl.create_default_context(cafile=certifi.where())
 
 VALID_TIMEFRAMES = {"1m", "5m", "15m", "1h", "4h", "1d"}
 VALID_STREAM_TIMEFRAMES = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d"}
