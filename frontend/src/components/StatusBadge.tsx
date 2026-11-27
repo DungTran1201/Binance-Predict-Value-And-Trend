@@ -2,15 +2,18 @@ import React from 'react';
 
 export type StatusVariant =
   | 'ONLINE'
+  | 'HEALTHY'
   | 'SUCCESS'
   | 'PASS'
   | 'COMPLETED'
   | 'RECONCILED'
   | 'SYNCHRONIZED'
+  | 'DEGRADED'
   | 'WARNING'
   | 'AWAITING_DATA'
   | 'PARTIAL'
   | 'STALE'
+  | 'RECOVERING'
   | 'OFFLINE'
   | 'FAILED'
   | 'ERROR'
@@ -38,13 +41,13 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({
   const normStatus = (status || '').toUpperCase();
 
   let variantClass = 'badge-neutral';
-  if (['ONLINE', 'SUCCESS', 'PASS', 'COMPLETED', 'RECONCILED', 'SYNCHRONIZED'].includes(normStatus)) {
+  if (['HEALTHY', 'ONLINE', 'SUCCESS', 'PASS', 'COMPLETED', 'RECONCILED', 'SYNCHRONIZED'].includes(normStatus)) {
     variantClass = 'badge-success';
-  } else if (['WARNING', 'AWAITING_DATA', 'PARTIAL', 'STALE'].includes(normStatus)) {
+  } else if (['DEGRADED', 'WARNING', 'AWAITING_DATA', 'PARTIAL', 'STALE'].includes(normStatus)) {
     variantClass = 'badge-warning';
   } else if (['OFFLINE', 'FAILED', 'ERROR', 'CRITICAL'].includes(normStatus)) {
     variantClass = 'badge-danger';
-  } else if (['RUNNING', 'PENDING', 'INFO'].includes(normStatus)) {
+  } else if (['RECOVERING', 'RUNNING', 'PENDING', 'INFO'].includes(normStatus)) {
     variantClass = 'badge-info';
   }
 

@@ -53,8 +53,8 @@ async def test_data_quality_valid_candles(test_db: AsyncSession):
     run = await DataQualityService.evaluate_klines(test_db, symbol="BTCUSDT", timeframe="1h")
     assert run.status == "PASSED"
     assert run.evaluated_row_count == 20
-    assert run.total_rules_evaluated == 10
-    assert run.rules_passed == 10
+    assert run.total_rules_evaluated == 13
+    assert run.rules_passed == 13
     assert run.rules_failed == 0
 
 

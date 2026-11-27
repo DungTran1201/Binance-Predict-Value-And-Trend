@@ -63,11 +63,12 @@ async def test_health_check_endpoint(client):
 
 @pytest.mark.asyncio
 async def test_system_status_endpoint(client):
-    """Verify /api/v1/system/status returns metrics."""
+    """Verify /api/v1/system/status returns dependency-derived health metrics (never hardcoded OPERATIONAL)."""
     res = await client.get("/api/v1/system/status")
     assert res.status_code == 200
     data = res.json()
-    assert data["status"] == "OPERATIONAL"
+    assert data["status"] in {"HEALTHY", "DEGRADED", "RECOVERING", "STALE", "CRITICAL", "UNAVAILABLE"}
+    assert "dependencies" in data and "database" in data["dependencies"]
     assert data["total_candles_stored"] >= 40
 
 

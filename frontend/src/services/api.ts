@@ -4,10 +4,26 @@ import {
   ForecastRecord,
   ForecastHistoryResponse,
   ModelCard,
-  SystemStatus
+  SystemStatus,
+  SystemResourcesResponse,
+  StreamingStatusResponse,
+  DataCatalogItem,
+  DLQEventItem,
+  IncrementalAnalyticsSnapshot
 } from '../types';
 
 const API_BASE = '/api/v1';
+
+function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      search.append(key, String(value));
+    }
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : '';
+}
 
 async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -30,6 +46,11 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json();
 }
 
+export function getMarketWebSocketUrl(): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}${API_BASE}/ws/market`;
+}
+
 export const api = {
   // Market
   getSymbols: (): Promise<SymbolInfo[]> =>
@@ -47,6 +68,36 @@ export const api = {
       }
     ),
 
+  // Streaming & Governance
+  getStreamingStatus: (): Promise<StreamingStatusResponse> =>
+    fetchJson<StreamingStatusResponse>(`${API_BASE}/streaming/status`),
+
+  getHotSources: (): Promise<{ count: number; active_count: number; total_received: number; sources: any[] }> =>
+    fetchJson(`${API_BASE}/streaming/hot-sources`),
+
+  getDLQEvents: (limit = 50): Promise<DLQEventItem[]> =>
+    fetchJson<DLQEventItem[]>(`${API_BASE}/streaming/dlq?limit=${limit}`),
+
+  flushStreamingBuffer: (): Promise<{ flushed: number; bronze_records?: number; silver_klines?: number; flush_duration_ms?: number }> =>
+    fetchJson(`${API_BASE}/streaming/flush`, { method: 'POST' }),
+
+  replayStreamMessages: (subject = 'market.>', startSeq = 1, maxMsgs = 50): Promise<any> =>
+    fetchJson(`${API_BASE}/streaming/replay`, {
+      method: 'POST',
+      body: JSON.stringify({ subject, start_seq: startSeq, max_msgs: maxMsgs })
+    }),
+
+  getCatalog: (layer?: string): Promise<DataCatalogItem[]> => {
+    const q = layer ? `?layer=${layer}` : '';
+    return fetchJson<DataCatalogItem[]>(`${API_BASE}/governance/catalog${q}`);
+  },
+
+  getStreamCheckpoints: (): Promise<any[]> =>
+    fetchJson(`${API_BASE}/governance/checkpoints`),
+
+  runRetentionCleanup: (): Promise<any> =>
+    fetchJson(`${API_BASE}/governance/retention/run`, { method: 'POST' }),
+
   // Forecasts
   generateForecast: (symbol: string, timeframe: string, horizonSteps = 6): Promise<ForecastRecord> =>
     fetchJson<ForecastRecord>(`${API_BASE}/forecasts/generate`, {
@@ -54,12 +105,10 @@ export const api = {
       body: JSON.stringify({ symbol, timeframe, horizon_steps: horizonSteps })
     }),
 
-  getForecasts: (symbol?: string, status?: string, page = 1, pageSize = 50): Promise<ForecastHistoryResponse> => {
-    const params = new URLSearchParams({ page: page.toString(), page_size: pageSize.toString() });
-    if (symbol) params.append('symbol', symbol);
-    if (status) params.append('status', status);
-    return fetchJson<ForecastHistoryResponse>(`${API_BASE}/forecasts?${params.toString()}`);
-  },
+  getForecasts: (symbol?: string, status?: string, page = 1, pageSize = 50): Promise<ForecastHistoryResponse> =>
+    fetchJson<ForecastHistoryResponse>(
+      `${API_BASE}/forecasts${buildQuery({ page, page_size: pageSize, symbol, status })}`
+    ),
 
   reconcileForecasts: () =>
     fetchJson<{ status: string; reconciled_count: number }>(`${API_BASE}/forecasts/reconcile`, {
@@ -67,13 +116,10 @@ export const api = {
     }),
 
   // Model Lab
-  getModels: (symbol?: string, timeframe?: string, isActive?: boolean): Promise<ModelCard[]> => {
-    const params = new URLSearchParams();
-    if (symbol) params.append('symbol', symbol);
-    if (timeframe) params.append('timeframe', timeframe);
-    if (isActive !== undefined) params.append('is_active', isActive.toString());
-    return fetchJson<ModelCard[]>(`${API_BASE}/models?${params.toString()}`);
-  },
+  getModels: (symbol?: string, timeframe?: string, isActive?: boolean): Promise<ModelCard[]> =>
+    fetchJson<ModelCard[]>(
+      `${API_BASE}/models${buildQuery({ symbol, timeframe, is_active: isActive })}`
+    ),
 
   trainModel: (symbol: string, timeframe: string, horizonSteps = 6, modelType = 'gradient_boosting', nSplits = 4) =>
     fetchJson<{ model_id: string; is_active: boolean; evaluation: any; feature_importances: Record<string, number> }>(
@@ -94,32 +140,36 @@ export const api = {
   getPipelineOverview: (): Promise<any> =>
     fetchJson(`${API_BASE}/pipelines/overview`),
 
-  getPipelineRuns: (symbol?: string, status?: string, limit = 50, offset = 0): Promise<any[]> => {
-    const params = new URLSearchParams({ limit: limit.toString(), offset: offset.toString() });
-    if (symbol) params.append('symbol', symbol);
-    if (status) params.append('status', status);
-    return fetchJson(`${API_BASE}/pipelines/runs?${params.toString()}`);
-  },
+  getPipelineRuns: (symbol?: string, status?: string, limit = 50, offset = 0): Promise<any[]> =>
+    fetchJson(`${API_BASE}/pipelines/runs${buildQuery({ limit, offset, symbol, status })}`),
 
   getPipelineRunDetails: (runId: string): Promise<any> =>
     fetchJson(`${API_BASE}/pipelines/runs/${runId}`),
 
-  triggerPipeline: (symbol: string, timeframe: string, lookbackDays = 30, syncMode = false) =>
+  triggerPipeline: (
+    symbol: string,
+    timeframe: string,
+    lookbackDays = 30,
+    syncMode = false,
+    skipNetworkIngest = false
+  ) =>
     fetchJson(`${API_BASE}/pipelines/trigger?sync_mode=${syncMode}`, {
       method: 'POST',
-      body: JSON.stringify({ symbol, timeframe, trigger_type: 'MANUAL', lookback_days: lookbackDays })
+      body: JSON.stringify({
+        symbol,
+        timeframe,
+        trigger_type: skipNetworkIngest ? 'RECOMPUTE' : 'MANUAL',
+        lookback_days: lookbackDays,
+        skip_network_ingest: skipNetworkIngest
+      })
     }),
 
   // Data Quality & Lineage
   getDataQualityOverview: (): Promise<any> =>
     fetchJson(`${API_BASE}/data-quality/overview`),
 
-  getDataQualityRuns: (symbol?: string, status?: string, limit = 50): Promise<any[]> => {
-    const params = new URLSearchParams({ limit: limit.toString() });
-    if (symbol) params.append('symbol', symbol);
-    if (status) params.append('status', status);
-    return fetchJson(`${API_BASE}/data-quality/runs?${params.toString()}`);
-  },
+  getDataQualityRuns: (symbol?: string, status?: string, limit = 50): Promise<any[]> =>
+    fetchJson(`${API_BASE}/data-quality/runs${buildQuery({ limit, symbol, status })}`),
 
   getDataQualityRunDetails: (runId: string): Promise<any> =>
     fetchJson(`${API_BASE}/data-quality/runs/${runId}`),
@@ -137,19 +187,11 @@ export const api = {
   getDatasets: (): Promise<any[]> =>
     fetchJson(`${API_BASE}/data-explorer/datasets`),
 
-  previewDataset: (dataset: string, page = 1, pageSize = 25, symbol?: string, timeframe?: string): Promise<any> => {
-    const params = new URLSearchParams({ dataset, page: page.toString(), page_size: pageSize.toString() });
-    if (symbol) params.append('symbol', symbol);
-    if (timeframe) params.append('timeframe', timeframe);
-    return fetchJson(`${API_BASE}/data-explorer/preview?${params.toString()}`);
-  },
+  previewDataset: (dataset: string, page = 1, pageSize = 25, symbol?: string, timeframe?: string): Promise<any> =>
+    fetchJson(`${API_BASE}/data-explorer/preview${buildQuery({ dataset, page, page_size: pageSize, symbol, timeframe })}`),
 
-  getExportCsvUrl: (dataset: string, symbol?: string, timeframe?: string, limit = 2000): string => {
-    const params = new URLSearchParams({ dataset, limit: limit.toString() });
-    if (symbol) params.append('symbol', symbol);
-    if (timeframe) params.append('timeframe', timeframe);
-    return `${API_BASE}/data-explorer/export?${params.toString()}`;
-  },
+  getExportCsvUrl: (dataset: string, symbol?: string, timeframe?: string, limit = 2000): string =>
+    `${API_BASE}/data-explorer/export${buildQuery({ dataset, limit, symbol, timeframe })}`,
 
   // Analytics
   getReturnsDistribution: (symbol: string, timeframe: string, limit = 500): Promise<any> =>
@@ -164,17 +206,32 @@ export const api = {
   getCorrelationMatrix: (symbols = 'BTCUSDT,ETHUSDT,BNBUSDT,SOLUSDT', timeframe = '1h', limit = 300): Promise<any> =>
     fetchJson(`${API_BASE}/analytics/correlations?symbols=${symbols}&timeframe=${timeframe}&limit=${limit}`),
 
+  getIncrementalAnalytics: (): Promise<{ snapshots: IncrementalAnalyticsSnapshot[] }> =>
+    fetchJson(`${API_BASE}/analytics/incremental`),
+
   // MLflow Tracking & Experiments
   getTrackingStatus: (): Promise<any> =>
     fetchJson(`${API_BASE}/models/tracking-status`),
 
-  getExperiments: (symbol?: string): Promise<any[]> => {
-    const params = new URLSearchParams();
-    if (symbol) params.append('symbol', symbol);
-    return fetchJson(`${API_BASE}/models/experiments?${params.toString()}`);
-  },
+  getExperiments: (symbol?: string): Promise<any[]> =>
+    fetchJson(`${API_BASE}/models/experiments${buildQuery({ symbol })}`),
 
-  // System
+  // System & Monitoring
   getSystemStatus: (): Promise<SystemStatus> =>
-    fetchJson<SystemStatus>(`${API_BASE}/system/status`)
+    fetchJson<SystemStatus>(`${API_BASE}/system/status`),
+
+  getSystemResources: (): Promise<SystemResourcesResponse> =>
+    fetchJson<SystemResourcesResponse>(`${API_BASE}/system/resources`),
+
+  getMonitoringOverview: (filters?: { venue?: string; market_type?: string; instrument_id?: string }): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/overview${buildQuery(filters || {})}`),
+
+  getMonitoringHistory: (minutes = 60, limit = 180, source: 'auto' | 'memory' | 'sql' = 'auto'): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/history${buildQuery({ minutes, limit, source })}`),
+
+  getMonitoringReliability: (filters?: { venue?: string; market_type?: string; instrument_id?: string }): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/reliability${buildQuery(filters || {})}`),
+
+  getMonitoringAlerts: (filters?: { severity?: string; category?: string; limit?: number }): Promise<any> =>
+    fetchJson(`${API_BASE}/monitoring/alerts${buildQuery(filters || {})}`)
 };
