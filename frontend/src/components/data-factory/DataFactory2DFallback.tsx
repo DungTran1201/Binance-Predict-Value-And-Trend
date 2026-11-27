@@ -36,13 +36,60 @@ export const DataFactory2DFallback: React.FC<DataFactory2DFallbackProps> = ({
           </h2>
         </div>
 
-        {/* Streaming Ingress & Processing Row */}
+        {/* Multi-Source Hot Ingestion Row */}
         <div style={{ marginBottom: '16px' }}>
           <div style={{ fontSize: '10px', color: '#00D8FF', fontWeight: 700, letterSpacing: '0.05em', marginBottom: '8px' }}>
-            ▲ REAL-TIME STREAMING & LAKEHOUSE INGESTION PATH
+            ▲ MULTI-SOURCE HOT INGESTION GATEWAYS (3 LIVE WEBSOCKET FEEDS)
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px' }}>
-            {FACTORY_STATIONS.slice(0, 4).map((st) => {
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
+            {FACTORY_STATIONS.slice(0, 3).map((st) => {
+              const isSelected = st.id === selectedStationId;
+              return (
+                <div
+                  key={st.id}
+                  onClick={() => onSelectStation(st)}
+                  style={{
+                    background: isSelected ? `${st.color}1F` : '#12161A',
+                    border: `1px solid ${isSelected ? st.color : '#222B35'}`,
+                    borderRadius: '6px',
+                    padding: '12px 14px',
+                    cursor: 'pointer',
+                    transition: 'all 0.2s ease',
+                    boxShadow: isSelected ? `0 0 16px ${st.color}33` : 'none'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <span style={{ fontSize: '10px', fontFamily: 'monospace', fontWeight: 700, color: st.color }}>
+                      {st.code}
+                    </span>
+                    <span
+                      style={{
+                        width: '6px',
+                        height: '6px',
+                        borderRadius: '50%',
+                        background: wsConnected ? '#0ECB81' : '#F6465D'
+                      }}
+                    />
+                  </div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: '#EAECEF', marginBottom: '2px' }}>
+                    {st.name}
+                  </div>
+                  <div style={{ fontSize: '10px', color: '#848E9C', lineHeight: '1.4' }}>
+                    {st.subtitle}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Streaming Normalization & Broker Processing Row */}
+        <div style={{ marginBottom: '16px' }}>
+          <div style={{ fontSize: '10px', color: '#FCD535', fontWeight: 700, letterSpacing: '0.05em', marginBottom: '8px' }}>
+            ► CANONICAL NORMALIZATION, BROKER &amp; STREAM PROCESSING
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' }}>
+            {FACTORY_STATIONS.slice(3, 6).map((st) => {
               const isSelected = st.id === selectedStationId;
               return (
                 <div
@@ -86,10 +133,10 @@ export const DataFactory2DFallback: React.FC<DataFactory2DFallbackProps> = ({
         {/* Downstream Storage, Intelligence, Warehouse & Serving Row */}
         <div>
           <div style={{ fontSize: '10px', color: '#10B981', fontWeight: 700, letterSpacing: '0.05em', marginBottom: '8px' }}>
-            ▼ STORAGE, ANALYTICS & SERVING PLANE
+            ▼ STORAGE, ANALYTICS &amp; SERVING PLANE
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px' }}>
-            {FACTORY_STATIONS.slice(4, 8).map((st) => {
+            {FACTORY_STATIONS.slice(6).map((st) => {
               const isSelected = st.id === selectedStationId;
               return (
                 <div

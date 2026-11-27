@@ -84,5 +84,67 @@ class CanonicalKlineEvent(BaseModel):
         return self
 
 
-CanonicalMarketEvent = Union[CanonicalAggTradeEvent, CanonicalKlineEvent]
+class CanonicalMarkPriceEvent(BaseModel):
+    """Canonical Binance Futures perpetual mark price, index price & funding rate event."""
+
+    schema_version: str = Field(default=CANONICAL_EVENT_SCHEMA_VERSION)
+    event_id: str
+    event_type: Literal["markPrice"] = "markPrice"
+    source: str = "binance_futures_ws"
+    symbol: str
+    mark_price: float = Field(gt=0.0)
+    index_price: float = Field(gt=0.0)
+    estimated_settle_price: Optional[float] = Field(default=None, gt=0.0)
+    funding_rate: float
+    basis_bps: float = 0.0
+    next_funding_time: Optional[datetime] = None
+    event_time: datetime
+    ingestion_time: datetime
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "CanonicalMarkPriceEvent":
+        self.symbol = self.symbol.upper()
+        self.event_time = ensure_utc_naive(self.event_time)
+        self.ingestion_time = ensure_utc_naive(self.ingestion_time)
+        if self.next_funding_time is not None:
+            self.next_funding_time = ensure_utc_naive(self.next_funding_time)
+        return self
+
+
+class CanonicalExchangeTickerEvent(BaseModel):
+    """Canonical cross-venue spot ticker event (e.g. Coinbase Exchange L1 best bid/ask)."""
+
+    schema_version: str = Field(default=CANONICAL_EVENT_SCHEMA_VERSION)
+    event_id: str
+    event_type: Literal["exchangeTicker"] = "exchangeTicker"
+    source: str = "coinbase_ws"
+    venue: str = "coinbase"
+    product_id: str
+    symbol: str
+    price: float = Field(gt=0.0)
+    best_bid: Optional[float] = Field(default=None, gt=0.0)
+    best_ask: Optional[float] = Field(default=None, gt=0.0)
+    spread_bps: Optional[float] = Field(default=None, ge=0.0)
+    volume_24h: Optional[float] = Field(default=None, ge=0.0)
+    last_size: Optional[float] = Field(default=None, ge=0.0)
+    event_time: datetime
+    ingestion_time: datetime
+
+    @model_validator(mode="after")
+    def _normalize_fields(self) -> "CanonicalExchangeTickerEvent":
+        self.symbol = self.symbol.upper()
+        self.venue = self.venue.lower()
+        self.event_time = ensure_utc_naive(self.event_time)
+        self.ingestion_time = ensure_utc_naive(self.ingestion_time)
+        if self.best_bid is not None and self.best_ask is not None and self.best_bid > self.best_ask:
+            raise ValueError("best_bid cannot exceed best_ask")
+        return self
+
+
+CanonicalMarketEvent = Union[
+    CanonicalAggTradeEvent,
+    CanonicalKlineEvent,
+    CanonicalMarkPriceEvent,
+    CanonicalExchangeTickerEvent,
+]
 

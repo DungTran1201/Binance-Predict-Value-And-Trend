@@ -4,28 +4,38 @@ import { useMarketStream } from '../context/MarketStreamContext';
 import { DataFactory3D } from '../components/data-factory/DataFactory3D';
 import { DataFactory2DFallback } from '../components/data-factory/DataFactory2DFallback';
 import { StationInspector } from '../components/data-factory/StationInspector';
+import { PackageInspector } from '../components/data-factory/PackageInspector';
 import { FactoryKPIStrip } from '../components/data-factory/FactoryKPIStrip';
 import { FactoryEventFeed } from '../components/data-factory/FactoryEventFeed';
-import { FACTORY_STATIONS, StationInfo } from '../components/data-factory/dataFactoryTypes';
+import { FACTORY_STATIONS, FactoryPackageData, StationInfo } from '../components/data-factory/dataFactoryTypes';
 import { api } from '../services/api';
 
 export const DataFactoryView: React.FC = () => {
-  const { wsState, streamStatus, recentFeed, lastMessageAt } = useMarketStream();
-  const [selectedStation, setSelectedStation] = useState<StationInfo | null>(FACTORY_STATIONS[2]); // Default to Broker Hub
+  const { wsState, liveSymbols, streamStatus, recentFeed, lastMessageAt } = useMarketStream();
+  const [selectedStation, setSelectedStation] = useState<StationInfo | null>(FACTORY_STATIONS[4]); // Default to Broker Hub
+  const [selectedPackage, setSelectedPackage] = useState<FactoryPackageData | null>(null);
   const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
   const [reducedMotion] = useState(false);
   const [resources, setResources] = useState<Record<string, any> | null>(null);
+  const [restStreamStatus, setRestStreamStatus] = useState<Record<string, any> | null>(null);
   const [syncing, setSyncing] = useState(false);
 
-  // Load backend resource statistics
+  // Load backend resource & streaming status statistics
   const loadResources = async () => {
     try {
-      const res = await api.getSystemResources();
+      const [res, st] = await Promise.all([
+        api.getSystemResources(),
+        api.getStreamingStatus().catch(() => null)
+      ]);
       setResources(res);
+      if (st) setRestStreamStatus(st);
     } catch {
       // ignore
     }
   };
+
+  const effectiveStreamStatus =
+    Object.keys(streamStatus).length > 0 ? streamStatus : restStreamStatus || {};
 
   useEffect(() => {
     loadResources();
@@ -151,10 +161,10 @@ export const DataFactoryView: React.FC = () => {
 
       {/* KPI Strip */}
       <FactoryKPIStrip
-        streamStatus={streamStatus}
+        streamStatus={effectiveStreamStatus}
         wsConnected={wsState === 'CONNECTED'}
         lastMessageAt={lastMessageAt}
-        profile={streamStatus.profile}
+        profile={effectiveStreamStatus.profile}
       />
 
       {/* Main Factory Canvas Area */}
@@ -172,26 +182,50 @@ export const DataFactoryView: React.FC = () => {
         {viewMode === '3d' ? (
           <DataFactory3D
             selectedStationId={selectedStation?.id || null}
-            onSelectStation={(st) => setSelectedStation(st)}
-            streamStatus={streamStatus}
+            selectedPackageId={selectedPackage?.packageId || null}
+            onSelectStation={(st) => {
+              setSelectedPackage(null);
+              setSelectedStation(st);
+            }}
+            onSelectPackage={(pkg) => {
+              setSelectedStation(null);
+              setSelectedPackage(pkg);
+            }}
+            streamStatus={effectiveStreamStatus}
+            liveSymbols={liveSymbols}
             wsConnected={wsState === 'CONNECTED'}
             reducedMotion={reducedMotion}
           />
         ) : (
           <DataFactory2DFallback
             selectedStationId={selectedStation?.id || null}
-            onSelectStation={(st) => setSelectedStation(st)}
+            onSelectStation={(st) => {
+              setSelectedPackage(null);
+              setSelectedStation(st);
+            }}
             wsConnected={wsState === 'CONNECTED'}
           />
         )}
 
-        {/* Side Inspector */}
-        {selectedStation && (
+        {/* Side Inspector (Machine or Cargo Package) */}
+        {selectedPackage && (
+          <PackageInspector
+            pkg={selectedPackage}
+            onClose={() => setSelectedPackage(null)}
+            onSelectStation={(st) => {
+              setSelectedPackage(null);
+              setSelectedStation(st);
+            }}
+          />
+        )}
+
+        {!selectedPackage && selectedStation && (
           <StationInspector
             station={selectedStation}
             onClose={() => setSelectedStation(null)}
-            streamStatus={streamStatus}
+            streamStatus={effectiveStreamStatus}
             resources={resources}
+            liveSymbols={liveSymbols}
             wsConnected={wsState === 'CONNECTED'}
             onFlush={handleFlush}
           />

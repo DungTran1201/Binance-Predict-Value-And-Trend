@@ -15,16 +15,31 @@ export const FactoryKPIStrip: React.FC<FactoryKPIStripProps> = ({
   profile = 'lite'
 }) => {
   const ingestor = streamStatus.ingestor || {};
+  const hotSources: any[] = Array.isArray(streamStatus.hot_sources) ? streamStatus.hot_sources : [];
   const producer = streamStatus.producer || {};
   const consumer = streamStatus.consumer || {};
+  const broker = streamStatus.broker || {};
   const pipelineFlow = streamStatus.pipeline_flow || {};
 
-  const inlineMs = pipelineFlow.inline_processing_ms || 0;
-  const bottleneck = pipelineFlow.primary_bottleneck_node || 'None';
-  const queueSize = producer.queue_size || 0;
-  const queueMax = producer.queue_maxsize || 2000;
+  const totalIngressEvents =
+    hotSources.length > 0
+      ? hotSources.reduce((acc, s) => acc + Number(s.received_count || 0), 0)
+      : Number(ingestor.received_count ?? ingestor.events_received ?? 0);
+  const activeSourcesCount =
+    hotSources.length > 0
+      ? hotSources.filter((s) => Boolean(s.connected)).length
+      : ingestor.connected
+        ? 1
+        : 0;
+  const totalSourcesCount = hotSources.length > 0 ? hotSources.length : 1;
+
+  const inlineMs = Number(pipelineFlow.totals?.total_inline_last_ms ?? pipelineFlow.inline_processing_ms ?? 0);
+  const bottleneck = pipelineFlow.totals?.bottleneck_node_name || pipelineFlow.primary_bottleneck_node || 'None';
+  const queueSize = Number(producer.queue_depth ?? producer.queue_size ?? 0);
+  const queueMax = Number(producer.queue_maxsize || 1000);
   const queuePct = Math.round((queueSize / queueMax) * 100);
-  const consumerLag = consumer.lag || 0;
+  const consumerLag = Number(broker.total_consumer_lag ?? consumer.lag ?? 0);
+  const consumedTotal = Number(consumer.consumed_count ?? consumer.committed_count ?? 0);
 
   return (
     <div
@@ -88,10 +103,10 @@ export const FactoryKPIStrip: React.FC<FactoryKPIStripProps> = ({
           <Zap size={14} color="#00D8FF" />
         </div>
         <div style={{ fontSize: '18px', fontWeight: 700, color: '#EAECEF', fontFamily: 'monospace' }}>
-          {formatNumber(ingestor.events_received || 0)}
+          {formatNumber(totalIngressEvents, 0)}
         </div>
         <div style={{ fontSize: '11px', color: '#848E9C' }}>
-          Active Symbols: <span style={{ color: '#00D8FF', fontWeight: 600 }}>{ingestor.symbols?.length || 2} pairs</span>
+          Hot Sources: <span style={{ color: '#00D8FF', fontWeight: 600 }}>{activeSourcesCount}/{totalSourcesCount} Live</span> • {ingestor.symbols?.length || 2} pairs
         </div>
       </div>
 
@@ -143,7 +158,7 @@ export const FactoryKPIStrip: React.FC<FactoryKPIStripProps> = ({
           {consumerLag} <span style={{ fontSize: '12px', color: '#848E9C' }}>msgs</span>
         </div>
         <div style={{ fontSize: '11px', color: '#848E9C' }}>
-          Committed: <span style={{ color: '#EAECEF' }}>{formatNumber(consumer.committed_count || 0)}</span>
+          Processed: <span style={{ color: '#EAECEF' }}>{formatNumber(consumedTotal, 0)}</span>
         </div>
       </div>
 

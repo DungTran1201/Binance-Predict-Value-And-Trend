@@ -1,13 +1,15 @@
 import React from 'react';
 import { X, Activity, RefreshCw } from 'lucide-react';
 import { StationInfo } from './dataFactoryTypes';
-import { formatNumber } from '../../utils/formatters';
+import { LiveSymbolUpdate } from '../../context/MarketStreamContext';
+import { formatCurrency, formatNumber } from '../../utils/formatters';
 
 interface StationInspectorProps {
   station: StationInfo;
   onClose: () => void;
   streamStatus: Record<string, any>;
   resources?: Record<string, any> | null;
+  liveSymbols?: Record<string, LiveSymbolUpdate>;
   wsConnected: boolean;
   onFlush?: () => Promise<void>;
 }
@@ -17,6 +19,7 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
   onClose,
   streamStatus,
   resources,
+  liveSymbols = {},
   wsConnected,
   onFlush
 }) => {
@@ -24,14 +27,29 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
 
   const broker = streamStatus.broker || {};
   const ingestor = streamStatus.ingestor || {};
+  const hotSources: any[] = Array.isArray(streamStatus.hot_sources) ? streamStatus.hot_sources : [];
   const producer = streamStatus.producer || {};
   const consumer = streamStatus.consumer || {};
   const pipelineFlow = streamStatus.pipeline_flow || {};
-  const nodes = pipelineFlow.nodes || {};
+  const nodesArray: any[] = Array.isArray(pipelineFlow.nodes) ? pipelineFlow.nodes : [];
+  const nodes: Record<string, any> = Object.fromEntries(nodesArray.map((n) => [n.node_id, n]));
+
+  const findHotSource = (sourceId: string) => hotSources.find((s) => s.source_id === sourceId) || {};
+  const btcLive = liveSymbols.BTCUSDT || Object.values(liveSymbols)[0];
 
   // Determine runtime status based on real telemetry
   let statusBadge = { label: 'ONLINE', color: '#0ECB81', bg: 'rgba(14, 203, 129, 0.15)' };
-  if (!wsConnected && station.category === 'INGEST') {
+  if (station.id === 'st_01b_futures_mark') {
+    const fut = findHotSource('binance_futures_ws');
+    if (fut.connected === false) {
+      statusBadge = { label: 'RECONNECTING', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
+    }
+  } else if (station.id === 'st_01c_coinbase_ticker') {
+    const cb = findHotSource('coinbase_ws');
+    if (cb.connected === false) {
+      statusBadge = { label: 'RECONNECTING', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
+    }
+  } else if (!wsConnected && station.category === 'INGEST') {
     statusBadge = { label: 'DISCONNECTED', color: '#F6465D', bg: 'rgba(246, 70, 93, 0.15)' };
   } else if (producer.backpressure_active && (station.category === 'BROKER' || station.category === 'INGEST')) {
     statusBadge = { label: 'BACKPRESSURE', color: '#FCD535', bg: 'rgba(252, 213, 53, 0.15)' };
@@ -57,8 +75,8 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">WS Connection</span>
-              <span className="val" style={{ color: wsConnected ? '#0ECB81' : '#F6465D' }}>
-                {wsConnected ? 'CONNECTED' : 'DISCONNECTED'}
+              <span className="val" style={{ color: ingestor.connected ? '#0ECB81' : '#F6465D' }}>
+                {ingestor.connected ? 'CONNECTED' : 'DISCONNECTED'}
               </span>
             </div>
             <div className="metric-box">
@@ -67,7 +85,7 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
             </div>
             <div className="metric-box">
               <span className="lbl">Received Events</span>
-              <span className="val">{formatNumber(ingestor.events_received || 0)}</span>
+              <span className="val">{formatNumber(ingestor.received_count ?? ingestor.events_received ?? 0, 0)}</span>
             </div>
             <div className="metric-box">
               <span className="lbl">Reconnect Count</span>
@@ -75,6 +93,74 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
             </div>
           </div>
         );
+
+      case 'st_01b_futures_mark': {
+        const fut = findHotSource('binance_futures_ws');
+        const futData = btcLive?.futures_mark;
+        return (
+          <div className="inspector-grid">
+            <div className="metric-box">
+              <span className="lbl">Futures WS</span>
+              <span className="val" style={{ color: fut.connected ? '#0ECB81' : '#FCD535' }}>
+                {fut.connected ? 'CONNECTED' : 'CONNECTING'}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="lbl">Received Mark Ticks</span>
+              <span className="val">{formatNumber(fut.received_count || 0, 0)}</span>
+            </div>
+            <div className="metric-box">
+              <span className="lbl">BTC Mark Price</span>
+              <span className="val" style={{ color: '#A855F7' }}>
+                {futData ? formatCurrency(futData.mark_price) : 'Awaiting tick'}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="lbl">Funding / Basis</span>
+              <span className="val">
+                {futData
+                  ? `${(futData.funding_rate * 100).toFixed(4)}% / ${futData.basis_bps.toFixed(1)} bps`
+                  : '—'}
+              </span>
+            </div>
+          </div>
+        );
+      }
+
+      case 'st_01c_coinbase_ticker': {
+        const cb = findHotSource('coinbase_ws');
+        const cbData = btcLive?.coinbase_ticker;
+        const spotPrice = btcLive?.live_price;
+        const crossDiff =
+          cbData && spotPrice ? (((cbData.price - spotPrice) / spotPrice) * 10000.0).toFixed(1) : null;
+        return (
+          <div className="inspector-grid">
+            <div className="metric-box">
+              <span className="lbl">Coinbase WS</span>
+              <span className="val" style={{ color: cb.connected ? '#0ECB81' : '#FCD535' }}>
+                {cb.connected ? 'CONNECTED' : 'CONNECTING'}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="lbl">Received Tickers</span>
+              <span className="val">{formatNumber(cb.received_count || 0, 0)}</span>
+            </div>
+            <div className="metric-box">
+              <span className="lbl">BTC-USD Ticker</span>
+              <span className="val" style={{ color: '#3B82F6' }}>
+                {cbData ? formatCurrency(cbData.price) : 'Awaiting tick'}
+              </span>
+            </div>
+            <div className="metric-box">
+              <span className="lbl">Bid-Ask / Cross-Venue</span>
+              <span className="val">
+                {cbData?.spread_bps != null ? `${cbData.spread_bps.toFixed(2)} bps` : '—'}
+                {crossDiff !== null ? ` (${crossDiff} bps vs Spot)` : ''}
+              </span>
+            </div>
+          </div>
+        );
+      }
 
       case 'st_02_normalize':
         const normNode = nodes.normalize || {};
@@ -111,22 +197,22 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
             <div className="metric-box">
               <span className="lbl">Queue Occupancy</span>
               <span className="val" style={{ color: producer.backpressure_active ? '#FCD535' : '#EAECEF' }}>
-                {producer.queue_size || 0} / {producer.queue_maxsize || 2000}
+                {producer.queue_depth ?? producer.queue_size ?? 0} / {producer.queue_maxsize || 1000}
               </span>
             </div>
             <div className="metric-box">
               <span className="lbl">Durable Stream Msgs</span>
-              <span className="val">{formatNumber(broker.messages || 0)}</span>
+              <span className="val">{formatNumber(broker.messages || 0, 0)}</span>
             </div>
             <div className="metric-box">
               <span className="lbl">Consumer Lag</span>
-              <span className="val" style={{ color: (consumer.lag || 0) > 50 ? '#FCD535' : '#0ECB81' }}>
-                {consumer.lag !== undefined ? consumer.lag : 0} msgs
+              <span className="val" style={{ color: (broker.total_consumer_lag ?? consumer.lag ?? 0) > 50 ? '#FCD535' : '#0ECB81' }}>
+                {broker.total_consumer_lag ?? consumer.lag ?? 0} msgs
               </span>
             </div>
             <div className="metric-box">
               <span className="lbl">DLQ Messages</span>
-              <span className="val">{producer.dlq_count || 0}</span>
+              <span className="val">{consumer.dlq_count ?? producer.dlq_count ?? 0}</span>
             </div>
           </div>
         );
@@ -137,16 +223,16 @@ export const StationInspector: React.FC<StationInspectorProps> = ({
           <div className="inspector-grid">
             <div className="metric-box">
               <span className="lbl">Consumer Processed</span>
-              <span className="val">{formatNumber(consumer.processed_count || 0)}</span>
+              <span className="val">{formatNumber(consumer.consumed_count ?? consumer.processed_count ?? 0, 0)}</span>
             </div>
             <div className="metric-box">
               <span className="lbl">Pending In-Memory</span>
-              <span className="val">{consumer.pending_events || 0} events</span>
+              <span className="val">{consumer.pending_buffer_records ?? consumer.pending_events ?? 0} events</span>
             </div>
             <div className="metric-box">
               <span className="lbl">Last Micro-Batch Flush</span>
               <span className="val" style={{ color: '#0ECB81' }}>
-                {flushNode.last_duration_ms !== undefined ? `${flushNode.last_duration_ms.toFixed(1)} ms` : 'Idle'}
+                {flushNode.last_ms !== undefined ? `${flushNode.last_ms.toFixed(1)} ms` : 'Idle'}
               </span>
             </div>
             <div className="metric-box">

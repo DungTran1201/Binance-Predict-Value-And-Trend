@@ -20,6 +20,26 @@ export interface LiveSymbolUpdate {
   };
   analytics?: IncrementalAnalyticsSnapshot;
   latest_forecast?: Record<string, any>;
+  futures_mark?: {
+    source: string;
+    mark_price: number;
+    index_price: number;
+    funding_rate: number;
+    basis_bps: number;
+    next_funding_time?: string | null;
+    event_time: string;
+  };
+  coinbase_ticker?: {
+    source: string;
+    venue: string;
+    product_id: string;
+    price: number;
+    best_bid?: number | null;
+    best_ask?: number | null;
+    spread_bps?: number | null;
+    volume_24h?: number | null;
+    event_time: string;
+  };
 }
 
 export interface StreamEventFeedItem {
@@ -29,6 +49,8 @@ export interface StreamEventFeedItem {
   qty?: number;
   vwap?: number | null;
   time: string;
+  sourceLabel?: 'SPOT' | 'FUTURES' | 'COINBASE';
+  detailText?: string;
 }
 
 export interface MarketStreamContextValue {
@@ -85,12 +107,35 @@ export const MarketStreamProvider: React.FC<{ children: React.ReactNode }> = ({ 
               for (const [sym, val] of Object.entries(msg.symbols as Record<string, LiveSymbolUpdate>)) {
                 if (val.live_price !== undefined && val.live_price !== null) {
                   additions.push({
-                    id: `${sym}-${msg.ts_ms || Date.now()}`,
+                    id: `${sym}-spot-${msg.ts_ms || Date.now()}`,
                     symbol: sym,
                     price: val.live_price,
                     qty: val.live_trade_qty,
                     vwap: val.live_vwap,
-                    time: val.live_trade_time || new Date().toISOString()
+                    time: val.live_trade_time || new Date().toISOString(),
+                    sourceLabel: 'SPOT'
+                  });
+                }
+                if (val.futures_mark) {
+                  additions.push({
+                    id: `${sym}-fut-${msg.ts_ms || Date.now()}`,
+                    symbol: sym,
+                    price: val.futures_mark.mark_price,
+                    time: val.futures_mark.event_time || new Date().toISOString(),
+                    sourceLabel: 'FUTURES',
+                    detailText: `Fund ${(val.futures_mark.funding_rate * 100).toFixed(4)}% • Basis ${val.futures_mark.basis_bps.toFixed(1)}bps`
+                  });
+                }
+                if (val.coinbase_ticker) {
+                  additions.push({
+                    id: `${sym}-cb-${msg.ts_ms || Date.now()}`,
+                    symbol: sym,
+                    price: val.coinbase_ticker.price,
+                    time: val.coinbase_ticker.event_time || new Date().toISOString(),
+                    sourceLabel: 'COINBASE',
+                    detailText: val.coinbase_ticker.spread_bps != null
+                      ? `Spread ${val.coinbase_ticker.spread_bps.toFixed(2)}bps`
+                      : val.coinbase_ticker.product_id
                   });
                 }
               }

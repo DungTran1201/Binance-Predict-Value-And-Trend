@@ -70,8 +70,33 @@ export const FactoryEventFeed: React.FC<FactoryEventFeedProps> = ({ events, wsCo
                 minWidth: '140px'
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '11px', fontWeight: 700, color: '#EAECEF' }}>{evt.symbol}</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: '#EAECEF' }}>{evt.symbol}</span>
+                  <span
+                    style={{
+                      fontSize: '8px',
+                      fontFamily: 'monospace',
+                      fontWeight: 700,
+                      padding: '1px 4px',
+                      borderRadius: '2px',
+                      background:
+                        evt.sourceLabel === 'FUTURES'
+                          ? 'rgba(168, 85, 247, 0.2)'
+                          : evt.sourceLabel === 'COINBASE'
+                            ? 'rgba(59, 130, 246, 0.2)'
+                            : 'rgba(0, 216, 255, 0.16)',
+                      color:
+                        evt.sourceLabel === 'FUTURES'
+                          ? '#C084FC'
+                          : evt.sourceLabel === 'COINBASE'
+                            ? '#60A5FA'
+                            : '#00D8FF'
+                    }}
+                  >
+                    {evt.sourceLabel || 'SPOT'}
+                  </span>
+                </div>
                 <span style={{ fontSize: '9px', color: '#848E9C', fontFamily: 'monospace' }}>
                   {evt.time.split('T')[1]?.slice(0, 8) || ''}
                 </span>
@@ -80,8 +105,14 @@ export const FactoryEventFeed: React.FC<FactoryEventFeedProps> = ({ events, wsCo
                 {formatCurrency(evt.price)}
               </div>
               <div style={{ fontSize: '10px', color: '#848E9C', display: 'flex', justifyContent: 'space-between' }}>
-                <span>Qty: {evt.qty ? formatNumber(evt.qty, 3) : '—'}</span>
-                <span>VWAP: {evt.vwap ? `$${evt.vwap.toFixed(1)}` : '—'}</span>
+                {evt.detailText ? (
+                  <span>{evt.detailText}</span>
+                ) : (
+                  <>
+                    <span>Qty: {evt.qty ? formatNumber(evt.qty, 3) : '—'}</span>
+                    <span>VWAP: {evt.vwap ? `$${evt.vwap.toFixed(1)}` : '—'}</span>
+                  </>
+                )}
               </div>
             </div>
           ))}

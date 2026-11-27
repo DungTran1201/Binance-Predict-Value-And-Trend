@@ -43,6 +43,39 @@ interface TradingViewCandleChartProps {
   onCrosshairMove?: (bar: { open: number; high: number; low: number; close: number; volume: number; time: string } | null) => void;
 }
 
+type OverlayToggleKey = 'sma' | 'ema' | 'boll' | 'vwap';
+
+interface OverlaySpec {
+  id: string;
+  toggleKey: OverlayToggleKey;
+  indicatorKey: string;
+  color: string;
+  lineWidth: 1 | 2 | 3 | 4;
+  lineStyle?: LineStyle;
+}
+
+const OVERLAY_SPECS: readonly OverlaySpec[] = [
+  { id: 'sma_20', toggleKey: 'sma', indicatorKey: 'sma_20', color: '#FCD535', lineWidth: 2 },
+  { id: 'ema_20', toggleKey: 'ema', indicatorKey: 'ema_20', color: '#00D8FF', lineWidth: 2 },
+  { id: 'boll_upper', toggleKey: 'boll', indicatorKey: 'bollinger_upper', color: '#848E9C', lineWidth: 1, lineStyle: LineStyle.Dashed },
+  { id: 'boll_mid', toggleKey: 'boll', indicatorKey: 'bollinger_middle', color: 'rgba(252, 213, 53, 0.6)', lineWidth: 1, lineStyle: LineStyle.Dotted },
+  { id: 'boll_lower', toggleKey: 'boll', indicatorKey: 'bollinger_lower', color: '#848E9C', lineWidth: 1, lineStyle: LineStyle.Dashed },
+  { id: 'vwap', toggleKey: 'vwap', indicatorKey: 'vwap', color: '#A855F7', lineWidth: 2 }
+];
+
+const toTimestamp = (timeStr: string): Time =>
+  (Math.floor(new Date(timeStr).getTime() / 1000) as unknown) as Time;
+
+const extractOverlayPoints = (
+  sorted: KlineCandle[],
+  values: (number | null)[] | undefined
+): { time: Time; value: number }[] => {
+  if (!values) return [];
+  return sorted
+    .map((c, i) => ({ time: toTimestamp(c.open_time), value: values[i] }))
+    .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
+};
+
 export const TradingViewCandleChart: React.FC<TradingViewCandleChartProps> = ({
   candles,
   indicatorsData,
@@ -58,23 +91,10 @@ export const TradingViewCandleChart: React.FC<TradingViewCandleChartProps> = ({
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
-
-  // Overlay series refs
-  const smaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const emaSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const bollUpperSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const bollMidSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const bollLowerSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const vwapSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const overlaySeriesRef = useRef<Map<string, ISeriesApi<'Line'>>>(new Map());
 
   // Price lines refs for cleanup
   const forecastPriceLinesRef = useRef<any[]>([]);
-
-  // Parse ISO string to lightweight-charts unix timestamp (seconds)
-  const toTimestamp = (timeStr: string): Time => {
-    const ms = new Date(timeStr).getTime();
-    return (Math.floor(ms / 1000) as unknown) as Time;
-  };
 
   // 1. Initialize Chart
   useEffect(() => {
@@ -148,61 +168,23 @@ export const TradingViewCandleChart: React.FC<TradingViewCandleChartProps> = ({
       }
     });
 
-    // Overlay Series
-    const smaSeries = chart.addSeries(LineSeries, {
-      color: '#FCD535',
-      lineWidth: 2,
-      priceLineVisible: false,
-      lastValueVisible: false
-    });
-
-    const emaSeries = chart.addSeries(LineSeries, {
-      color: '#00D8FF',
-      lineWidth: 2,
-      priceLineVisible: false,
-      lastValueVisible: false
-    });
-
-    const bollUpperSeries = chart.addSeries(LineSeries, {
-      color: '#848E9C',
-      lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
-      priceLineVisible: false,
-      lastValueVisible: false
-    });
-
-    const bollMidSeries = chart.addSeries(LineSeries, {
-      color: 'rgba(252, 213, 53, 0.6)',
-      lineWidth: 1,
-      lineStyle: LineStyle.Dotted,
-      priceLineVisible: false,
-      lastValueVisible: false
-    });
-
-    const bollLowerSeries = chart.addSeries(LineSeries, {
-      color: '#848E9C',
-      lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
-      priceLineVisible: false,
-      lastValueVisible: false
-    });
-
-    const vwapSeries = chart.addSeries(LineSeries, {
-      color: '#A855F7',
-      lineWidth: 2,
-      priceLineVisible: false,
-      lastValueVisible: false
-    });
+    // Overlay Series (Registry-driven)
+    const overlayMap = new Map<string, ISeriesApi<'Line'>>();
+    for (const spec of OVERLAY_SPECS) {
+      const series = chart.addSeries(LineSeries, {
+        color: spec.color,
+        lineWidth: spec.lineWidth,
+        lineStyle: spec.lineStyle,
+        priceLineVisible: false,
+        lastValueVisible: false
+      });
+      overlayMap.set(spec.id, series);
+    }
 
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
-    smaSeriesRef.current = smaSeries;
-    emaSeriesRef.current = emaSeries;
-    bollUpperSeriesRef.current = bollUpperSeries;
-    bollMidSeriesRef.current = bollMidSeries;
-    bollLowerSeriesRef.current = bollLowerSeries;
-    vwapSeriesRef.current = vwapSeries;
+    overlaySeriesRef.current = overlayMap;
 
     // Crosshair listener for header OHLCV
     if (onCrosshairMove) {
@@ -270,73 +252,15 @@ export const TradingViewCandleChart: React.FC<TradingViewCandleChartProps> = ({
     candleSeriesRef.current.setData(formattedCandles);
     volumeSeriesRef.current.setData(formattedVolume);
 
-    // Apply Overlays
+    // Apply Overlays uniformly via Registry
     if (indicatorsData) {
-      // SMA
-      if (smaSeriesRef.current) {
-        if (activeOverlays.sma && indicatorsData.sma_20) {
-          const smaPoints = sorted
-            .map((c, i) => ({
-              time: toTimestamp(c.open_time),
-              value: indicatorsData.sma_20[i]
-            }))
-            .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
-          smaSeriesRef.current.setData(smaPoints);
+      for (const spec of OVERLAY_SPECS) {
+        const series = overlaySeriesRef.current.get(spec.id);
+        if (!series) continue;
+        if (activeOverlays[spec.toggleKey]) {
+          series.setData(extractOverlayPoints(sorted, indicatorsData[spec.indicatorKey]));
         } else {
-          smaSeriesRef.current.setData([]);
-        }
-      }
-
-      // EMA
-      if (emaSeriesRef.current) {
-        if (activeOverlays.ema && indicatorsData.ema_20) {
-          const emaPoints = sorted
-            .map((c, i) => ({
-              time: toTimestamp(c.open_time),
-              value: indicatorsData.ema_20[i]
-            }))
-            .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
-          emaSeriesRef.current.setData(emaPoints);
-        } else {
-          emaSeriesRef.current.setData([]);
-        }
-      }
-
-      // Bollinger Bands
-      if (bollUpperSeriesRef.current && bollMidSeriesRef.current && bollLowerSeriesRef.current) {
-        if (activeOverlays.boll && indicatorsData.bollinger_upper) {
-          const upper = sorted
-            .map((c, i) => ({ time: toTimestamp(c.open_time), value: indicatorsData.bollinger_upper[i] }))
-            .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
-          const mid = sorted
-            .map((c, i) => ({ time: toTimestamp(c.open_time), value: indicatorsData.bollinger_middle?.[i] }))
-            .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
-          const lower = sorted
-            .map((c, i) => ({ time: toTimestamp(c.open_time), value: indicatorsData.bollinger_lower?.[i] }))
-            .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
-
-          bollUpperSeriesRef.current.setData(upper);
-          bollMidSeriesRef.current.setData(mid);
-          bollLowerSeriesRef.current.setData(lower);
-        } else {
-          bollUpperSeriesRef.current.setData([]);
-          bollMidSeriesRef.current.setData([]);
-          bollLowerSeriesRef.current.setData([]);
-        }
-      }
-
-      // VWAP
-      if (vwapSeriesRef.current) {
-        if (activeOverlays.vwap && indicatorsData.vwap) {
-          const vwapPoints = sorted
-            .map((c, i) => ({
-              time: toTimestamp(c.open_time),
-              value: indicatorsData.vwap[i]
-            }))
-            .filter((p): p is { time: Time; value: number } => p.value !== null && p.value !== undefined);
-          vwapSeriesRef.current.setData(vwapPoints);
-        } else {
-          vwapSeriesRef.current.setData([]);
+          series.setData([]);
         }
       }
     }

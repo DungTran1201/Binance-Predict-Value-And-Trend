@@ -25,7 +25,12 @@ from backend.app.core.metrics import (
 from backend.app.models.governance import DeadLetterEvent, StreamCheckpoint
 from backend.app.models.lake import BatchLedger
 from backend.app.models.market import Kline, Symbol, SyncCheckpoint
-from backend.app.schemas.events import CanonicalAggTradeEvent, CanonicalKlineEvent
+from backend.app.schemas.events import (
+    CanonicalAggTradeEvent,
+    CanonicalExchangeTickerEvent,
+    CanonicalKlineEvent,
+    CanonicalMarkPriceEvent,
+)
 from backend.app.services.data_quality_service import DataQualityService
 from backend.app.services.governance_service import GovernanceService
 from backend.app.storage import get_data_root
@@ -308,6 +313,10 @@ class MedallionStreamConsumer:
                 evt = CanonicalAggTradeEvent.model_validate(raw_obj)
             elif event_type == "kline":
                 evt = CanonicalKlineEvent.model_validate(raw_obj)
+            elif event_type == "markPrice":
+                evt = CanonicalMarkPriceEvent.model_validate(raw_obj)
+            elif event_type == "exchangeTicker":
+                evt = CanonicalExchangeTickerEvent.model_validate(raw_obj)
             else:
                 raise ValueError(f"Unknown canonical event_type: {event_type!r}")
         except Exception as exc:
@@ -406,6 +415,36 @@ class MedallionStreamConsumer:
                         "is_closed": evt.is_closed,
                     },
                     "analytics": snap,
+                })
+        elif isinstance(evt, CanonicalMarkPriceEvent):
+            if self.ws_hub:
+                self.ws_hub.publish_symbol_update(evt.symbol, {
+                    "symbol": evt.symbol,
+                    "futures_mark": {
+                        "source": evt.source,
+                        "mark_price": evt.mark_price,
+                        "index_price": evt.index_price,
+                        "funding_rate": evt.funding_rate,
+                        "basis_bps": evt.basis_bps,
+                        "next_funding_time": evt.next_funding_time.isoformat() if evt.next_funding_time else None,
+                        "event_time": evt.event_time.isoformat(),
+                    },
+                })
+        elif isinstance(evt, CanonicalExchangeTickerEvent):
+            if self.ws_hub:
+                self.ws_hub.publish_symbol_update(evt.symbol, {
+                    "symbol": evt.symbol,
+                    "coinbase_ticker": {
+                        "source": evt.source,
+                        "venue": evt.venue,
+                        "product_id": evt.product_id,
+                        "price": evt.price,
+                        "best_bid": evt.best_bid,
+                        "best_ask": evt.best_ask,
+                        "spread_bps": evt.spread_bps,
+                        "volume_24h": evt.volume_24h,
+                        "event_time": evt.event_time.isoformat(),
+                    },
                 })
 
         t_ana1 = time.perf_counter()

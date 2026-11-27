@@ -27,7 +27,9 @@
 ### 2.1 System Context
 ```mermaid
 flowchart LR
-    BinanceWS["Binance Public WebSocket (aggTrade, kline_1m)"] --> Platform["Single-Node Financial Intelligence Platform"]
+    BinanceWS["Binance Spot WS (aggTrade, kline_1m)"] --> Platform["Single-Node Financial Intelligence Platform"]
+    BinanceFutWS["Binance Futures WS (markPrice@1s, fundingRate)"] --> Platform
+    CoinbaseWS["Coinbase Exchange WS (ticker, best_bid/ask)"] --> Platform
     BinanceREST["Binance Public REST API (Historical Klines)"] --> Platform
     User["Analyst / Trader Browser"] -->|HTTPS REST & Coalesced WS| Platform
     Ops["Operator / Prometheus"] -->|Metrics & Health Probes| Platform
@@ -38,7 +40,7 @@ flowchart LR
 ```mermaid
 flowchart TB
     subgraph DP["DATA PLANE"]
-        Ing["WS & REST Ingestion"] --> NATS["NATS JetStream Broker"]
+        Ing["Multi-Source Hot WS (Binance Spot, Binance Futures, Coinbase) & REST"] --> NATS["NATS JetStream Broker"]
         NATS --> Cons["Durable Pull Consumers"]
         Cons --> Brz["Bronze (zstd JSONL)"]
         Brz --> Slv["Silver (Parquet + DQ)"]
@@ -71,9 +73,11 @@ flowchart TB
 ### 2.3 Component Relationships
 ```mermaid
 flowchart LR
-    WS["BinanceWSClient"] -->|Bounded Queue| Prod["JetStreamProducer"]
+    WS["ST-01 BinanceWSClient (Spot)"] -->|Bounded Queue| Prod["JetStreamProducer"]
+    FWS["ST-01B BinanceFuturesMarkPrice"] -->|Bounded Queue| Prod
+    CWS["ST-01C CoinbaseTickerSource"] -->|Bounded Queue| Prod
     REST["BinanceSyncService"] --> Prod
-    Prod --> Broker["NATS JetStream"]
+    Prod --> Broker["NATS JetStream (market.>)"]
     Broker -->|Pull Batch| C1["MedallionConsumer (Bronze & Silver)"]
     Broker -->|Pull Batch| C2["AnalyticsFeatureConsumer"]
     Broker -->|Pull Batch| C3["ServingGatewayBridge"]

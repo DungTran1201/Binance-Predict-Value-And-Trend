@@ -16,6 +16,11 @@ from backend.app.storage.medallion import MedallionStorageManager
 from backend.app.streaming.binance_ws import BinanceWebSocketIngestor
 from backend.app.streaming.broker import MessageBroker, create_broker
 from backend.app.streaming.consumers import MedallionStreamConsumer
+from backend.app.streaming.hot_sources import (
+    BinanceFuturesMarkPriceSource,
+    CoinbaseTickerHotSource,
+    HotSourceRegistry,
+)
 from backend.app.streaming.producer import BoundedEventProducer
 from backend.app.streaming.telemetry import PipelineTelemetryTracker
 from backend.app.streaming.ws_hub import WSBroadcastHub
@@ -44,6 +49,23 @@ class StreamPlatformRuntime:
             on_reconnect_gap_heal=self._gap_heal_all,
             telemetry=self.telemetry,
         )
+        self.hot_sources = HotSourceRegistry()
+        if settings.streaming.enable_futures_mark_source:
+            self.hot_sources.register(
+                BinanceFuturesMarkPriceSource(
+                    producer=self.producer,
+                    symbols=settings.streaming.symbols,
+                    telemetry=self.telemetry,
+                )
+            )
+        if settings.streaming.enable_coinbase_ticker_source:
+            self.hot_sources.register(
+                CoinbaseTickerHotSource(
+                    producer=self.producer,
+                    symbols=settings.streaming.symbols,
+                    telemetry=self.telemetry,
+                )
+            )
         self.consumer = MedallionStreamConsumer(
             broker=self.broker,
             durable_name=f"medallion_{settings.profile.value}_consumer",
@@ -83,6 +105,7 @@ class StreamPlatformRuntime:
                 logger.warning(f"Consumer start deferred until broker ready: {exc}")
         if start_ingestor:
             await self.ingestor.start()
+            await self.hot_sources.start_all()
 
         self._maintenance_task = asyncio.create_task(self._maintenance_loop(), name="stream_maintenance")
         logger.info(
@@ -100,6 +123,7 @@ class StreamPlatformRuntime:
                 pass
             self._maintenance_task = None
         await self.ingestor.stop()
+        await self.hot_sources.stop_all()
         await self.producer.stop()
         await self.consumer.stop()
         await self.ws_hub.stop()
@@ -171,6 +195,7 @@ class StreamPlatformRuntime:
                         "profile": settings.profile.value,
                         "broker": stream_info,
                         "ingestor": self.ingestor.stats(),
+                        "hot_sources": self.all_hot_sources_stats(),
                         "producer": self.producer.stats(),
                         "consumer": self.consumer.stats(),
                         "pipeline_flow": pipeline_flow,
@@ -187,14 +212,26 @@ class StreamPlatformRuntime:
             cycle += 1
             await asyncio.sleep(1.0)
 
+    def all_hot_sources_stats(self) -> list[Dict[str, Any]]:
+        """Return unified telemetry list covering primary Spot WS and registered hot sources."""
+        spot_stats = {
+            "source_id": "binance_ws",
+            "name": "Binance Spot Market WS",
+            "station_code": "ST-01",
+            "stream_type": ",".join(settings.streaming.streams),
+            **self.ingestor.stats(),
+        }
+        return [spot_stats, *self.hot_sources.stats_list()]
+
     def build_pipeline_flow(self, broker_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Compute current per-node & total real-time pipeline timing telemetry."""
         b_info = broker_info or {}
         p_stats = self.producer.stats()
         i_stats = self.ingestor.stats()
         c_stats = self.consumer.stats()
+        hot_list = self.all_hot_sources_stats()
         return self.telemetry.build_snapshot(
-            ws_connected=bool(i_stats.get("connected")),
+            ws_connected=bool(i_stats.get("connected") or self.hot_sources.any_connected()),
             broker_connected=bool(b_info.get("connected", self.broker.is_connected())),
             backpressure_active=bool(p_stats.get("backpressure_active")),
             streaming_enabled=settings.streaming.enabled,
@@ -203,6 +240,8 @@ class StreamPlatformRuntime:
                     "connected": i_stats.get("connected"),
                     "symbols": len(i_stats.get("symbols", [])),
                     "reconnects": i_stats.get("reconnect_count", 0),
+                    "hot_sources_active": sum(1 for s in hot_list if s.get("connected")),
+                    "hot_sources_total": len(hot_list),
                 },
                 "normalize": {
                     "malformed_count": i_stats.get("malformed_count", 0),
@@ -248,6 +287,7 @@ class StreamPlatformRuntime:
             "embedded_in_api": settings.streaming.embedded_in_api,
             "broker": broker_info,
             "ingestor": self.ingestor.stats(),
+            "hot_sources": self.all_hot_sources_stats(),
             "producer": self.producer.stats(),
             "consumer": self.consumer.stats(),
             "ws_clients": self.ws_hub.client_count,

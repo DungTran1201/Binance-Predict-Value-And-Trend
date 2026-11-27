@@ -11,7 +11,9 @@
 
 ```mermaid
 flowchart LR
-    BWS["Binance Public WebSocket (aggTrade, kline_1m)"] -->|"TLS Stream (Async)"| DP["Single-Node Data Intelligence Platform"]
+    BWS["ST-01 Binance Spot WS (aggTrade, kline_1m)"] -->|"TLS Stream (Async)"| DP["Single-Node Data Intelligence Platform"]
+    FWS["ST-01B Binance Futures WS (markPrice@1s, funding)"] -->|"TLS Stream (Async)"| DP
+    CWS["ST-01C Coinbase Exchange WS (ticker, bid/ask)"] -->|"TLS Stream (Async)"| DP
     BREST["Binance Public REST API (klines, aggTrades)"] -->|"HTTPS Backfill / Gap-Heal"| DP
     Analyst["Analyst / Operator Browser"] <-->|"HTTP REST & Coalesced WS (/api/v1/ws/market)"| DP
     Ops["Operator / Prometheus Scraper"] -->|"HTTP GET /metrics & /api/v1/system/resources"| DP

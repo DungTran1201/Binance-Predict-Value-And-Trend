@@ -19,17 +19,49 @@ export const FACTORY_STATIONS: StationInfo[] = [
   {
     id: 'st_01_sources',
     code: 'ST-01',
-    name: 'Data Sources Gateway',
+    name: 'Binance Spot Gateway',
     subtitle: 'Binance Public WS & REST Connectors',
     category: 'INGEST',
     position: [-14, 0, -8],
-    size: [3.2, 2.0, 3.2],
+    size: [3.0, 2.0, 3.0],
     color: '#00D8FF',
     accentColor: '#00B4D8',
-    role: 'External market connectivity and raw event stream ingress',
+    role: 'Primary spot market connectivity and raw event stream ingress',
     description: 'Establishes persistent duplex WebSocket connections to Binance Vision for real-time aggTrade and kline_1m feeds, alongside idempotent REST backfill connectors.',
-    inputContract: 'Public Binance WS (wss://stream.binance.com) & REST API',
-    outputContract: 'Raw JSON frames { e: "aggTrade" | "kline", s: symbol, p, q, T }',
+    inputContract: 'Public Binance Spot WS (aggTrade, kline_1m) & REST API',
+    outputContract: 'CanonicalTradeEvent & CanonicalKlineEvent',
+    pathType: 'streaming'
+  },
+  {
+    id: 'st_01b_futures_mark',
+    code: 'ST-01B',
+    name: 'Futures Mark & Funding',
+    subtitle: 'Binance Perpetual WS (markPrice@1s)',
+    category: 'INGEST',
+    position: [-14, 0, -13],
+    size: [2.8, 1.9, 2.8],
+    color: '#A855F7',
+    accentColor: '#9333EA',
+    role: 'Real-time perpetual derivatives mark price, basis & funding rate feed',
+    description: 'Streams 1-second mark price, index price, basis spread (bps), and perpetual funding rate from Binance USD-M Futures public WebSocket.',
+    inputContract: 'Binance Futures WS (wss://fstream.binance.com @markPrice@1s)',
+    outputContract: 'CanonicalMarkPriceEvent (market.markprice.{SYMBOL})',
+    pathType: 'streaming'
+  },
+  {
+    id: 'st_01c_coinbase_ticker',
+    code: 'ST-01C',
+    name: 'Coinbase Ticker Feed',
+    subtitle: 'Cross-Venue L1 Best Bid/Ask WS',
+    category: 'INGEST',
+    position: [-14, 0, -3],
+    size: [2.8, 1.9, 2.8],
+    color: '#3B82F6',
+    accentColor: '#2563EB',
+    role: 'Cross-exchange spot price discovery and bid-ask microstructure feed',
+    description: 'Ingests live L1 ticker, best bid, best ask, and spread telemetry from Coinbase Exchange WebSocket for cross-venue arbitrage spread monitoring.',
+    inputContract: 'Coinbase Exchange WS (wss://ws-feed.exchange.coinbase.com)',
+    outputContract: 'CanonicalExchangeTickerEvent (market.ticker.coinbase.{SYMBOL})',
     pathType: 'streaming'
   },
   {
@@ -153,6 +185,23 @@ export interface ConnectionWire {
   toPos: [number, number, number];
   pathType: 'streaming' | 'batch';
   color: string;
+  conveyorName?: string;
+  payloadType?: string;
+}
+
+export interface FactoryPackageData {
+  packageId: string;
+  conveyorName: string;
+  fromId: string;
+  toId: string;
+  pathType: 'streaming' | 'batch';
+  color: string;
+  payloadType: string;
+  sourceLabel: 'SPOT' | 'FUTURES' | 'COINBASE' | 'BROKER' | 'LAKEHOUSE' | 'ANALYTICS' | 'WAREHOUSE' | 'GATEWAY';
+  symbol: string;
+  timestamp: string;
+  summary: string;
+  payloadPreview: Record<string, any>;
 }
 
 export const FACTORY_CONNECTIONS: ConnectionWire[] = [
@@ -162,7 +211,29 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [-14, 0.5, -8],
     toPos: [-7, 0.5, -8],
     pathType: 'streaming',
-    color: '#00D8FF'
+    color: '#00D8FF',
+    conveyorName: 'Spot Ingress Conveyor',
+    payloadType: 'aggTrade / kline_1m'
+  },
+  {
+    fromId: 'st_01b_futures_mark',
+    toId: 'st_02_normalize',
+    fromPos: [-14, 0.5, -13],
+    toPos: [-7, 0.5, -8],
+    pathType: 'streaming',
+    color: '#A855F7',
+    conveyorName: 'Futures Derivatives Conveyor',
+    payloadType: 'markPrice@1s'
+  },
+  {
+    fromId: 'st_01c_coinbase_ticker',
+    toId: 'st_02_normalize',
+    fromPos: [-14, 0.5, -3],
+    toPos: [-7, 0.5, -8],
+    pathType: 'streaming',
+    color: '#3B82F6',
+    conveyorName: 'Cross-Venue Ticker Conveyor',
+    payloadType: 'exchangeTicker'
   },
   {
     fromId: 'st_02_normalize',
@@ -170,7 +241,9 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [-7, 0.5, -8],
     toPos: [0, 0.5, -8],
     pathType: 'streaming',
-    color: '#00B4D8'
+    color: '#00B4D8',
+    conveyorName: 'Canonical Queue Line',
+    payloadType: 'CanonicalMarketEvent'
   },
   {
     fromId: 'st_03_broker',
@@ -178,7 +251,9 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [0, 0.5, -8],
     toPos: [7, 0.5, -8],
     pathType: 'streaming',
-    color: '#FCD535'
+    color: '#FCD535',
+    conveyorName: 'JetStream Pull Conveyor',
+    payloadType: 'JetStream Batch (ACK/NAK)'
   },
   {
     fromId: 'st_04_stream_processing',
@@ -186,7 +261,9 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [7, 0.5, -8],
     toPos: [14, 0.5, -4],
     pathType: 'streaming',
-    color: '#0ECB81'
+    color: '#0ECB81',
+    conveyorName: 'Medallion Flush Line',
+    payloadType: 'Bronze zstd + Silver Parquet'
   },
   {
     fromId: 'st_04_stream_processing',
@@ -194,7 +271,9 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [7, 0.5, -8],
     toPos: [7, 0.5, 4],
     pathType: 'streaming',
-    color: '#0ECB81'
+    color: '#0ECB81',
+    conveyorName: 'O(1) Stream Compute Line',
+    payloadType: 'Incremental Indicators'
   },
   {
     fromId: 'st_05_medallion',
@@ -202,7 +281,9 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [14, 0.5, -4],
     toPos: [-2, 0.5, 4],
     pathType: 'batch',
-    color: '#6366F1'
+    color: '#6366F1',
+    conveyorName: 'OLAP Snapshot Roller Line',
+    payloadType: 'DuckDB Star Schema ETL'
   },
   {
     fromId: 'st_06_intelligence',
@@ -210,7 +291,9 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [7, 0.5, 4],
     toPos: [-11, 0.5, 4],
     pathType: 'streaming',
-    color: '#10B981'
+    color: '#10B981',
+    conveyorName: 'Coalesced Serving Conveyor',
+    payloadType: 'WS tick_batch Frame'
   },
   {
     fromId: 'st_07_warehouse',
@@ -218,6 +301,8 @@ export const FACTORY_CONNECTIONS: ConnectionWire[] = [
     fromPos: [-2, 0.5, 4],
     toPos: [-11, 0.5, 4],
     pathType: 'batch',
-    color: '#F59E0B'
+    color: '#F59E0B',
+    conveyorName: 'Warehouse Query Dispatch',
+    payloadType: 'OLAP Analytical Mart'
   }
 ];

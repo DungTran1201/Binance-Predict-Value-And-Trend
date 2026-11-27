@@ -1,38 +1,228 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { FACTORY_STATIONS, FACTORY_CONNECTIONS, StationInfo } from './dataFactoryTypes';
+import {
+  ConnectionWire,
+  FACTORY_CONNECTIONS,
+  FACTORY_STATIONS,
+  FactoryPackageData,
+  StationInfo
+} from './dataFactoryTypes';
+import {
+  AnimatedStationHandle,
+  buildCargoPackage,
+  buildConveyorBelt,
+  buildFactoryEnvironment,
+  buildStationMachine,
+  ConveyorBeltHandle
+} from './factory3dBuilders';
+import { LiveSymbolUpdate } from '../../context/MarketStreamContext';
 
 interface DataFactory3DProps {
   selectedStationId: string | null;
+  selectedPackageId?: string | null;
   onSelectStation: (station: StationInfo) => void;
+  onSelectPackage?: (pkg: FactoryPackageData) => void;
   streamStatus: Record<string, any>;
+  liveSymbols?: Record<string, LiveSymbolUpdate>;
   wsConnected: boolean;
   reducedMotion?: boolean;
 }
 
+function buildLivePackageSnapshot(
+  conn: ConnectionWire,
+  pkgIdx: number,
+  liveSymbols: Record<string, LiveSymbolUpdate>,
+  streamStatus: Record<string, any>
+): FactoryPackageData {
+  const symKeys = Object.keys(liveSymbols);
+  const symbol = symKeys.length > 0 ? symKeys[pkgIdx % symKeys.length] : 'BTCUSDT';
+  const live = liveSymbols[symbol] || {};
+  const nowIso = new Date().toISOString();
+  const broker = streamStatus.broker || {};
+  const consumer = streamStatus.consumer || {};
+  const packageId = `PKG-${conn.fromId.split('_')[1]?.toUpperCase() || '01'}-${pkgIdx + 1}`;
+
+  if (conn.fromId === 'st_01b_futures_mark') {
+    const fut = live.futures_mark;
+    return {
+      packageId,
+      conveyorName: conn.conveyorName || 'Futures Derivatives Conveyor',
+      fromId: conn.fromId,
+      toId: conn.toId,
+      pathType: conn.pathType,
+      color: conn.color,
+      payloadType: 'CanonicalMarkPriceEvent',
+      sourceLabel: 'FUTURES',
+      symbol,
+      timestamp: fut?.event_time || nowIso,
+      summary: fut
+        ? `Mark $${fut.mark_price.toLocaleString()} • Funding ${(fut.funding_rate * 100).toFixed(4)}%`
+        : 'Perpetual Mark Price & Funding Rate (1s)',
+      payloadPreview: fut || { event_type: 'markPrice', symbol, status: 'awaiting_tick' }
+    };
+  }
+
+  if (conn.fromId === 'st_01c_coinbase_ticker') {
+    const cb = live.coinbase_ticker;
+    return {
+      packageId,
+      conveyorName: conn.conveyorName || 'Cross-Venue Ticker Conveyor',
+      fromId: conn.fromId,
+      toId: conn.toId,
+      pathType: conn.pathType,
+      color: conn.color,
+      payloadType: 'CanonicalExchangeTickerEvent',
+      sourceLabel: 'COINBASE',
+      symbol,
+      timestamp: cb?.event_time || nowIso,
+      summary: cb
+        ? `${cb.product_id} $${cb.price.toLocaleString()} • Spread ${cb.spread_bps?.toFixed(2) ?? '—'} bps`
+        : 'Coinbase Exchange L1 Best Bid/Ask Ticker',
+      payloadPreview: cb || { event_type: 'exchangeTicker', venue: 'coinbase', symbol, status: 'awaiting_tick' }
+    };
+  }
+
+  if (conn.fromId === 'st_01_sources') {
+    return {
+      packageId,
+      conveyorName: conn.conveyorName || 'Spot Ingress Conveyor',
+      fromId: conn.fromId,
+      toId: conn.toId,
+      pathType: conn.pathType,
+      color: conn.color,
+      payloadType: 'CanonicalAggTradeEvent / Kline',
+      sourceLabel: 'SPOT',
+      symbol,
+      timestamp: live.live_trade_time || nowIso,
+      summary:
+        live.live_price != null
+          ? `Spot $${live.live_price.toLocaleString()} • Qty ${live.live_trade_qty ?? '—'}`
+          : 'Binance Spot WebSocket Tick & 1m Bar',
+      payloadPreview: {
+        symbol,
+        price: live.live_price ?? null,
+        qty: live.live_trade_qty ?? null,
+        vwap: live.live_vwap ?? null,
+        kline_1m: live.kline_1m ?? null
+      }
+    };
+  }
+
+  if (conn.fromId === 'st_03_broker') {
+    return {
+      packageId,
+      conveyorName: conn.conveyorName || 'JetStream Pull Conveyor',
+      fromId: conn.fromId,
+      toId: conn.toId,
+      pathType: conn.pathType,
+      color: conn.color,
+      payloadType: 'JetStream Durable Batch',
+      sourceLabel: 'BROKER',
+      symbol,
+      timestamp: nowIso,
+      summary: `Stream Msgs: ${broker.messages ?? 0} • Consumer Lag: ${broker.total_consumer_lag ?? 0}`,
+      payloadPreview: {
+        stream: broker.stream || 'MARKET_EVENTS',
+        messages: broker.messages ?? 0,
+        total_consumer_lag: broker.total_consumer_lag ?? 0,
+        last_seq: consumer.last_seq ?? 0
+      }
+    };
+  }
+
+  if (conn.fromId === 'st_04_stream_processing' && conn.toId === 'st_06_intelligence') {
+    const ana = live.analytics as any;
+    return {
+      packageId,
+      conveyorName: conn.conveyorName || 'O(1) Stream Compute Line',
+      fromId: conn.fromId,
+      toId: conn.toId,
+      pathType: conn.pathType,
+      color: conn.color,
+      payloadType: 'IncrementalAnalyticsSnapshot',
+      sourceLabel: 'ANALYTICS',
+      symbol,
+      timestamp: nowIso,
+      summary: ana
+        ? `RSI14: ${ana.rsi_14?.toFixed(2) ?? '—'} • ATR14: ${ana.atr_14?.toFixed(2) ?? '—'}`
+        : 'O(1) Rolling Technical & Risk Indicators',
+      payloadPreview: ana || { symbol, metrics: ['EMA', 'RSI14', 'MACD', 'ATR14', 'VaR95'] }
+    };
+  }
+
+  if (conn.fromId === 'st_05_medallion' || conn.fromId === 'st_07_warehouse') {
+    return {
+      packageId,
+      conveyorName: conn.conveyorName || 'Lakehouse / Warehouse Batch',
+      fromId: conn.fromId,
+      toId: conn.toId,
+      pathType: conn.pathType,
+      color: conn.color,
+      payloadType: conn.payloadType || 'Parquet / DuckDB Snapshot',
+      sourceLabel: conn.fromId === 'st_05_medallion' ? 'LAKEHOUSE' : 'WAREHOUSE',
+      symbol,
+      timestamp: nowIso,
+      summary: `${conn.payloadType || 'Columnar Batch'} • ${symbol}`,
+      payloadPreview: {
+        route: `${conn.fromId} -> ${conn.toId}`,
+        format: conn.fromId === 'st_05_medallion' ? 'Apache Parquet + zstd' : 'DuckDB Star Schema',
+        symbol
+      }
+    };
+  }
+
+  return {
+    packageId,
+    conveyorName: conn.conveyorName || 'Factory Conveyor',
+    fromId: conn.fromId,
+    toId: conn.toId,
+    pathType: conn.pathType,
+    color: conn.color,
+    payloadType: conn.payloadType || 'CanonicalMarketEvent',
+    sourceLabel: conn.toId === 'st_08_serving' ? 'GATEWAY' : 'SPOT',
+    symbol,
+    timestamp: nowIso,
+    summary: `${conn.payloadType || 'Event'} (${symbol})`,
+    payloadPreview: {
+      symbol,
+      route: `${conn.fromId} -> ${conn.toId}`,
+      live_price: live.live_price ?? null
+    }
+  };
+}
+
 export const DataFactory3D: React.FC<DataFactory3DProps> = ({
   selectedStationId,
+  selectedPackageId,
   onSelectStation,
+  onSelectPackage,
   streamStatus,
+  liveSymbols = {},
   wsConnected,
   reducedMotion = false
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // Keep latest callbacks/props in refs for requestAnimationFrame loop
   const onSelectStationRef = useRef(onSelectStation);
   onSelectStationRef.current = onSelectStation;
+  const onSelectPackageRef = useRef(onSelectPackage);
+  onSelectPackageRef.current = onSelectPackage;
   const streamStatusRef = useRef(streamStatus);
   streamStatusRef.current = streamStatus;
+  const liveSymbolsRef = useRef(liveSymbols);
+  liveSymbolsRef.current = liveSymbols;
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
   const reducedMotionRef = useRef(reducedMotion);
   reducedMotionRef.current = reducedMotion;
   const selectedStationIdRef = useRef(selectedStationId);
   selectedStationIdRef.current = selectedStationId;
+  const selectedPackageIdRef = useRef(selectedPackageId);
+  selectedPackageIdRef.current = selectedPackageId;
 
   const [hoveredStation, setHoveredStation] = useState<StationInfo | null>(null);
+  const [hoveredPackage, setHoveredPackage] = useState<FactoryPackageData | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -42,19 +232,18 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
     let width = container.clientWidth || 800;
     let height = container.clientHeight || 550;
 
-    // 1. Scene setup
+    // 1. Scene & Camera
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0B0E11');
-    scene.fog = new THREE.FogExp2('#0B0E11', 0.015);
+    scene.fog = new THREE.FogExp2('#0B0E11', 0.012);
 
-    // 2. Camera setup - Isometric perspective
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 1000);
-    const initialCamPos = new THREE.Vector3(26, 26, 26);
-    const targetLookAt = new THREE.Vector3(0, 0, 0);
+    const initialCamPos = new THREE.Vector3(26, 25, 26);
+    const targetLookAt = new THREE.Vector3(0, 0, -2);
     camera.position.copy(initialCamPos);
     camera.lookAt(targetLookAt);
 
-    // 3. Renderer
+    // 2. Renderer
     let renderer: THREE.WebGLRenderer;
     try {
       renderer = new THREE.WebGLRenderer({
@@ -64,224 +253,107 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
         powerPreference: 'high-performance'
       });
     } catch {
-      // Fallback handled by parent if WebGL completely unsupported
       return;
     }
 
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.1;
+    renderer.toneMappingExposure = 1.15;
 
-    // 4. Lighting
-    const ambientLight = new THREE.AmbientLight('#334155', 1.8);
-    scene.add(ambientLight);
-
-    const dirLight = new THREE.DirectionalLight('#E2E8F0', 2.2);
-    dirLight.position.set(20, 35, 15);
+    // 3. Industrial Lighting
+    scene.add(new THREE.AmbientLight('#475569', 1.8));
+    const dirLight = new THREE.DirectionalLight('#E2E8F0', 2.4);
+    dirLight.position.set(22, 36, 18);
     scene.add(dirLight);
-
-    // Secondary fill light (cool cyan)
-    const fillLight = new THREE.DirectionalLight('#00D8FF', 0.9);
-    fillLight.position.set(-20, 15, -15);
+    const fillLight = new THREE.DirectionalLight('#00D8FF', 0.85);
+    fillLight.position.set(-22, 16, -15);
     scene.add(fillLight);
+    const hubLight = new THREE.PointLight('#FCD535', 1.4, 34);
+    hubLight.position.set(0, 5, -8);
+    scene.add(hubLight);
 
-    // Hub accent point light (gold warm glow)
-    const hubPointLight = new THREE.PointLight('#FCD535', 1.5, 30);
-    hubPointLight.position.set(0, 4, -8);
-    scene.add(hubPointLight);
+    // 4. Factory Environment
+    buildFactoryEnvironment(scene);
 
-    // 5. Floor Grid
-    const gridHelper = new THREE.GridHelper(50, 50, '#1E293B', '#111827');
-    gridHelper.position.y = -0.05;
-    scene.add(gridHelper);
-
-    // Subtle dark circular platform
-    const platformGeo = new THREE.CylinderGeometry(28, 28, 0.1, 48);
-    const platformMat = new THREE.MeshStandardMaterial({
-      color: '#0D1117',
-      roughness: 0.9,
-      metalness: 0.1
-    });
-    const platform = new THREE.Mesh(platformGeo, platformMat);
-    platform.position.y = -0.15;
-    scene.add(platform);
-
-    // 6. Build Stations
-    const stationMeshes: { mesh: THREE.Group; info: StationInfo; coreMesh: THREE.Mesh }[] = [];
+    // 5. Industrial Station Machines
+    const stationHandles: AnimatedStationHandle[] = [];
     const interactiveObjects: THREE.Object3D[] = [];
 
     FACTORY_STATIONS.forEach((info) => {
-      const group = new THREE.Group();
-      group.position.set(...info.position);
-
-      // Station Base plinth
-      const baseGeo = new THREE.BoxGeometry(info.size[0], 0.3, info.size[2]);
-      const baseMat = new THREE.MeshStandardMaterial({
-        color: '#161E27',
-        roughness: 0.7,
-        metalness: 0.3
+      const handle = buildStationMachine(info);
+      scene.add(handle.mesh);
+      stationHandles.push(handle);
+      handle.mesh.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.userData.stationInfo = info;
+          interactiveObjects.push(child);
+        }
       });
-      const baseMesh = new THREE.Mesh(baseGeo, baseMat);
-      baseMesh.position.y = 0.15;
-      group.add(baseMesh);
-
-      // Glowing trim ring on base
-      const trimGeo = new THREE.BoxGeometry(info.size[0] + 0.1, 0.06, info.size[2] + 0.1);
-      const trimMat = new THREE.MeshBasicMaterial({
-        color: info.color,
-        transparent: true,
-        opacity: 0.6
-      });
-      const trimMesh = new THREE.Mesh(trimGeo, trimMat);
-      trimMesh.position.y = 0.03;
-      group.add(trimMesh);
-
-      // Station Main Machinery Structure
-      let coreGeo: THREE.BufferGeometry;
-      if (info.category === 'BROKER') {
-        // Cylindrical broker distributor
-        coreGeo = new THREE.CylinderGeometry(info.size[0] * 0.45, info.size[0] * 0.45, info.size[1], 24);
-      } else if (info.category === 'STORAGE') {
-        // Multi-level warehouse vault
-        coreGeo = new THREE.BoxGeometry(info.size[0] * 0.85, info.size[1], info.size[2] * 0.85);
-      } else {
-        coreGeo = new THREE.BoxGeometry(info.size[0] * 0.8, info.size[1], info.size[2] * 0.8);
-      }
-
-      const coreMat = new THREE.MeshStandardMaterial({
-        color: '#1F2937',
-        roughness: 0.4,
-        metalness: 0.6,
-        emissive: new THREE.Color(info.color),
-        emissiveIntensity: 0.15
-      });
-      const coreMesh = new THREE.Mesh(coreGeo, coreMat);
-      coreMesh.position.y = 0.3 + info.size[1] / 2;
-      group.add(coreMesh);
-
-      // Station Status Beacon / LED Crown
-      const beaconGeo = new THREE.SphereGeometry(0.22, 16, 16);
-      const beaconMat = new THREE.MeshBasicMaterial({ color: info.color });
-      const beaconMesh = new THREE.Mesh(beaconGeo, beaconMat);
-      beaconMesh.position.y = 0.4 + info.size[1] + 0.3;
-      group.add(beaconMesh);
-
-      // Text label sprite
-      const canvasLabel = document.createElement('canvas');
-      canvasLabel.width = 256;
-      canvasLabel.height = 72;
-      const ctx = canvasLabel.getContext('2d');
-      if (ctx) {
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-        ctx.strokeStyle = info.color;
-        ctx.lineWidth = 3;
-        ctx.beginPath();
-        ctx.roundRect(4, 4, 248, 64, 8);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = info.color;
-        ctx.font = 'bold 24px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText(info.code, 128, 32);
-
-        ctx.fillStyle = '#E2E8F0';
-        ctx.font = 'bold 18px sans-serif';
-        ctx.fillText(info.name.split(' ')[0], 128, 56);
-      }
-      const labelTexture = new THREE.CanvasTexture(canvasLabel);
-      const labelMat = new THREE.SpriteMaterial({ map: labelTexture, transparent: true });
-      const labelSprite = new THREE.Sprite(labelMat);
-      labelSprite.position.set(0, 0.4 + info.size[1] + 1.2, 0);
-      labelSprite.scale.set(3.2, 0.9, 1);
-      group.add(labelSprite);
-
-      // Tag for raycasting
-      group.userData = { stationInfo: info };
-      coreMesh.userData = { stationInfo: info };
-      baseMesh.userData = { stationInfo: info };
-      interactiveObjects.push(coreMesh, baseMesh);
-
-      scene.add(group);
-      stationMeshes.push({ mesh: group, info, coreMesh });
     });
 
-    // 7. Build Connection Pipelines & Flowing Particles
-    const connectionParticles: {
-      points: THREE.Points;
-      positions: Float32Array;
-      curve: THREE.CatmullRomCurve3;
+    // 6. Conveyor Belts & Clickable Moving Cargo Packages
+    const conveyorHandles: ConveyorBeltHandle[] = [];
+    interface MovingPackage {
+      mesh: THREE.Group;
+      conn: ConnectionWire;
+      curve: THREE.LineCurve3;
+      progress: number;
       speed: number;
-      progress: Float32Array;
-    }[] = [];
+      pkgIdx: number;
+      packageId: string;
+    }
+    const movingPackages: MovingPackage[] = [];
 
     FACTORY_CONNECTIONS.forEach((conn) => {
-      // Create pipeline tube
-      const p1 = new THREE.Vector3(...conn.fromPos);
-      const p2 = new THREE.Vector3(...conn.toPos);
-      // Slight elevation arc
-      const mid = p1.clone().lerp(p2, 0.5).add(new THREE.Vector3(0, 0.4, 0));
-      const curve = new THREE.CatmullRomCurve3([p1, mid, p2]);
+      const belt = buildConveyorBelt(scene, conn);
+      conveyorHandles.push(belt);
 
-      const tubeGeo = new THREE.TubeGeometry(curve, 32, 0.08, 8, false);
-      const tubeMat = new THREE.MeshStandardMaterial({
-        color: conn.pathType === 'batch' ? '#334155' : '#1E293B',
-        roughness: 0.6,
-        metalness: 0.5,
-        transparent: true,
-        opacity: 0.8
-      });
-      const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-      scene.add(tubeMesh);
+      const isBatch = conn.pathType === 'batch';
+      const pkgCount = isBatch ? 2 : 3;
+      for (let i = 0; i < pkgCount; i++) {
+        const pkgMesh = buildCargoPackage(conn.color, isBatch);
+        const progress = i / pkgCount;
+        const pt = belt.curve.getPoint(progress);
+        pkgMesh.position.set(pt.x, pt.y + 0.2, pt.z);
+        const packageId = `PKG-${conn.fromId.split('_')[1]?.toUpperCase() || '01'}-${i + 1}`;
 
-      // Animated glowing pulse particles along the pipe
-      const particleCount = conn.pathType === 'batch' ? 8 : 16;
-      const positions = new Float32Array(particleCount * 3);
-      const progress = new Float32Array(particleCount);
+        const resolvePkg = () =>
+          buildLivePackageSnapshot(conn, i, liveSymbolsRef.current, streamStatusRef.current);
 
-      for (let i = 0; i < particleCount; i++) {
-        progress[i] = i / particleCount;
-        const pt = curve.getPoint(progress[i]);
-        positions[i * 3] = pt.x;
-        positions[i * 3 + 1] = pt.y;
-        positions[i * 3 + 2] = pt.z;
+        pkgMesh.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            child.userData.packageResolver = resolvePkg;
+            child.userData.packageId = packageId;
+            interactiveObjects.push(child);
+          }
+        });
+
+        scene.add(pkgMesh);
+        movingPackages.push({
+          mesh: pkgMesh,
+          conn,
+          curve: belt.curve,
+          progress,
+          speed: isBatch ? 0.08 : 0.22,
+          pkgIdx: i,
+          packageId
+        });
       }
-
-      const particleGeo = new THREE.BufferGeometry();
-      particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-
-      const particleMat = new THREE.PointsMaterial({
-        color: new THREE.Color(conn.color),
-        size: 0.35,
-        transparent: true,
-        opacity: 0.9,
-        blending: THREE.AdditiveBlending
-      });
-
-      const particlePoints = new THREE.Points(particleGeo, particleMat);
-      scene.add(particlePoints);
-
-      connectionParticles.push({
-        points: particlePoints,
-        positions,
-        curve,
-        speed: conn.pathType === 'batch' ? 0.08 : 0.22,
-        progress
-      });
     });
 
-    // 8. Mouse & Interaction Controls
+    // 7. Mouse & Camera Controls
     const raycaster = new THREE.Raycaster();
     const mouse = new THREE.Vector2(-999, -999);
     let isDragging = false;
+    let didDragMove = false;
     let prevMouseX = 0;
     let prevMouseY = 0;
     let cameraAngle = Math.PI / 4;
-    let cameraRadius = 45;
-    let cameraPitch = 0.7; // radians above horizon
-    let targetCameraLookAt = new THREE.Vector3(0, 0, 0);
-    const currentCameraLookAt = new THREE.Vector3(0, 0, 0);
+    let cameraRadius = 46;
+    let cameraPitch = 0.68;
+    const targetCameraLookAt = new THREE.Vector3(0, 0, -2);
+    const currentCameraLookAt = new THREE.Vector3(0, 0, -2);
 
     const onPointerMove = (e: MouseEvent) => {
       const rect = canvas.getBoundingClientRect();
@@ -291,8 +363,9 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
       if (isDragging) {
         const deltaX = e.clientX - prevMouseX;
         const deltaY = e.clientY - prevMouseY;
+        if (Math.abs(deltaX) > 2 || Math.abs(deltaY) > 2) didDragMove = true;
         cameraAngle -= deltaX * 0.006;
-        cameraPitch = Math.max(0.2, Math.min(Math.PI / 2.2, cameraPitch + deltaY * 0.005));
+        cameraPitch = Math.max(0.22, Math.min(Math.PI / 2.2, cameraPitch + deltaY * 0.005));
         prevMouseX = e.clientX;
         prevMouseY = e.clientY;
       }
@@ -300,6 +373,7 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
 
     const onPointerDown = (e: MouseEvent) => {
       isDragging = true;
+      didDragMove = false;
       prevMouseX = e.clientX;
       prevMouseY = e.clientY;
     };
@@ -309,19 +383,22 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
     };
 
     const onClick = (e: MouseEvent) => {
+      if (didDragMove) return;
       const rect = canvas.getBoundingClientRect();
       const clickMouse = new THREE.Vector2(
         ((e.clientX - rect.left) / rect.width) * 2 - 1,
         -((e.clientY - rect.top) / rect.height) * 2 + 1
       );
       raycaster.setFromCamera(clickMouse, camera);
-      const intersects = raycaster.intersectObjects(interactiveObjects, true);
+      const intersects = raycaster.intersectObjects(interactiveObjects, false);
       if (intersects.length > 0) {
-        const hit = intersects[0];
-        let station = hit.object.userData.stationInfo as StationInfo | undefined;
-        if (!station && hit.object.parent) {
-          station = hit.object.parent.userData.stationInfo as StationInfo | undefined;
+        const hitObj = intersects[0].object;
+        const pkgResolver = hitObj.userData.packageResolver as (() => FactoryPackageData) | undefined;
+        if (pkgResolver && onSelectPackageRef.current) {
+          onSelectPackageRef.current(pkgResolver());
+          return;
         }
+        const station = hitObj.userData.stationInfo as StationInfo | undefined;
         if (station) {
           onSelectStationRef.current(station);
           targetCameraLookAt.set(station.position[0], station.position[1] + 1, station.position[2]);
@@ -340,7 +417,6 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
     canvas.addEventListener('click', onClick);
     canvas.addEventListener('wheel', onWheel, { passive: false });
 
-    // 9. Resize Handling
     const handleResize = () => {
       if (!container || !renderer) return;
       width = container.clientWidth || 800;
@@ -349,73 +425,76 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
       camera.updateProjectionMatrix();
       renderer.setSize(width, height);
     };
-
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(container);
 
-    // 10. Animation Loop
+    // 8. Animation Loop
     let animationFrameId: number;
-    let clock = new THREE.Clock();
+    const clock = new THREE.Clock();
 
     const animate = () => {
       animationFrameId = requestAnimationFrame(animate);
       const delta = Math.min(clock.getDelta(), 0.1);
+      const elapsed = clock.getElapsedTime();
 
-      // Camera smooth follow
       currentCameraLookAt.lerp(targetCameraLookAt, 0.06);
-
-      const cx = currentCameraLookAt.x + cameraRadius * Math.cos(cameraPitch) * Math.sin(cameraAngle);
-      const cy = currentCameraLookAt.y + cameraRadius * Math.sin(cameraPitch);
-      const cz = currentCameraLookAt.z + cameraRadius * Math.cos(cameraPitch) * Math.cos(cameraAngle);
-
-      camera.position.set(cx, cy, cz);
+      camera.position.set(
+        currentCameraLookAt.x + cameraRadius * Math.cos(cameraPitch) * Math.sin(cameraAngle),
+        currentCameraLookAt.y + cameraRadius * Math.sin(cameraPitch),
+        currentCameraLookAt.z + cameraRadius * Math.cos(cameraPitch) * Math.cos(cameraAngle)
+      );
       camera.lookAt(currentCameraLookAt);
 
-      // Raycast for hover
+      // Raycast hover for packages & stations
       raycaster.setFromCamera(mouse, camera);
-      const intersects = raycaster.intersectObjects(interactiveObjects, true);
+      const intersects = raycaster.intersectObjects(interactiveObjects, false);
+      let hoveredPkgId: string | null = null;
       if (intersects.length > 0 && !isDragging) {
-        let hoverStation = intersects[0].object.userData.stationInfo as StationInfo | undefined;
-        if (!hoverStation && intersects[0].object.parent) {
-          hoverStation = intersects[0].object.parent.userData.stationInfo as StationInfo | undefined;
-        }
-        if (hoverStation) {
+        const hitObj = intersects[0].object;
+        const pkgResolver = hitObj.userData.packageResolver as (() => FactoryPackageData) | undefined;
+        if (pkgResolver) {
           canvas.style.cursor = 'pointer';
-          setHoveredStation(hoverStation);
+          hoveredPkgId = hitObj.userData.packageId as string;
+          setHoveredPackage(pkgResolver());
+          setHoveredStation(null);
+        } else {
+          const hoverStation = hitObj.userData.stationInfo as StationInfo | undefined;
+          if (hoverStation) {
+            canvas.style.cursor = 'pointer';
+            setHoveredStation(hoverStation);
+            setHoveredPackage(null);
+          }
         }
       } else {
         canvas.style.cursor = isDragging ? 'grabbing' : 'default';
         setHoveredStation(null);
+        setHoveredPackage(null);
       }
 
-      // Station pulse & selection highlights
-      stationMeshes.forEach(({ mesh, info, coreMesh }) => {
-        const isSelected = info.id === selectedStationIdRef.current;
-        const mat = coreMesh.material as THREE.MeshStandardMaterial;
+      const isFlowing = wsConnectedRef.current && !reducedMotionRef.current;
 
-        if (isSelected) {
-          mat.emissiveIntensity = 0.5 + Math.sin(clock.getElapsedTime() * 5) * 0.2;
-          mesh.scale.set(1.05, 1.05, 1.05);
-        } else {
-          mat.emissiveIntensity = 0.15;
-          mesh.scale.set(1.0, 1.0, 1.0);
-        }
+      // Animate stations
+      stationHandles.forEach((handle) => {
+        const isSelected = handle.info.id === selectedStationIdRef.current;
+        const mat = handle.coreMesh.material as THREE.MeshStandardMaterial;
+        mat.emissiveIntensity = isSelected ? 0.45 + Math.sin(elapsed * 5) * 0.18 : 0.16;
+        handle.mesh.scale.setScalar(isSelected ? 1.05 : 1.0);
+        handle.animate(elapsed, delta, isFlowing);
       });
 
-      // Flowing conveyor particles
-      const isFlowing = wsConnectedRef.current && !reducedMotionRef.current;
-      connectionParticles.forEach((cp) => {
-        const posAttr = cp.points.geometry.attributes.position;
-        const count = cp.progress.length;
-
-        for (let i = 0; i < count; i++) {
-          if (isFlowing) {
-            cp.progress[i] = (cp.progress[i] + cp.speed * delta) % 1.0;
-          }
-          const pt = cp.curve.getPoint(cp.progress[i]);
-          posAttr.setXYZ(i, pt.x, pt.y, pt.z);
+      // Animate moving 3D cargo packages along conveyor belts
+      movingPackages.forEach((mp) => {
+        if (isFlowing) {
+          mp.progress = (mp.progress + mp.speed * delta) % 1.0;
         }
-        posAttr.needsUpdate = true;
+        const pt = mp.curve.getPoint(mp.progress);
+        const tangent = mp.curve.getTangent(mp.progress);
+        mp.mesh.position.set(pt.x, pt.y + 0.22, pt.z);
+        mp.mesh.rotation.y = Math.atan2(tangent.x, tangent.z);
+
+        const isHighlighted =
+          mp.packageId === selectedPackageIdRef.current || mp.packageId === hoveredPkgId;
+        mp.mesh.scale.setScalar(isHighlighted ? 1.35 : 1.0);
       });
 
       renderer.render(scene, camera);
@@ -423,7 +502,6 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
 
     animate();
 
-    // 11. Cleanup
     return () => {
       cancelAnimationFrame(animationFrameId);
       resizeObserver.disconnect();
@@ -443,7 +521,6 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
           }
         }
       });
-
       renderer.dispose();
     };
   }, []);
@@ -461,22 +538,17 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
     >
       <canvas
         ref={canvasRef}
-        style={{
-          width: '100%',
-          height: '100%',
-          display: 'block',
-          outline: 'none'
-        }}
+        style={{ width: '100%', height: '100%', display: 'block', outline: 'none' }}
       />
 
-      {/* Floating Hover Card */}
+      {/* Floating Station Hover Card */}
       {hoveredStation && (
         <div
           style={{
             position: 'absolute',
             bottom: '16px',
             left: '16px',
-            background: 'rgba(18, 22, 26, 0.92)',
+            background: 'rgba(18, 22, 26, 0.94)',
             border: `1px solid ${hoveredStation.color}`,
             borderRadius: '6px',
             padding: '10px 14px',
@@ -503,11 +575,50 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
               {hoveredStation.name}
             </span>
           </div>
-          <div style={{ fontSize: '11px', color: '#848E9C' }}>
-            {hoveredStation.subtitle}
-          </div>
+          <div style={{ fontSize: '11px', color: '#848E9C' }}>{hoveredStation.subtitle}</div>
           <div style={{ fontSize: '10px', color: hoveredStation.color, marginTop: '6px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-            Click to inspect telemetry
+            Click machine to inspect telemetry
+          </div>
+        </div>
+      )}
+
+      {/* Floating Cargo Package Hover Card */}
+      {hoveredPackage && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: '16px',
+            left: '16px',
+            background: 'rgba(18, 22, 26, 0.95)',
+            border: `1px solid ${hoveredPackage.color}`,
+            borderRadius: '6px',
+            padding: '10px 14px',
+            pointerEvents: 'none',
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.65)',
+            maxWidth: '330px'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
+            <span
+              style={{
+                fontFamily: 'monospace',
+                fontSize: '10px',
+                padding: '2px 6px',
+                borderRadius: '3px',
+                background: hoveredPackage.color,
+                color: '#0B0E11',
+                fontWeight: 700
+              }}
+            >
+              {hoveredPackage.packageId}
+            </span>
+            <span style={{ fontSize: '12px', fontWeight: 700, color: '#EAECEF' }}>
+              {hoveredPackage.conveyorName}
+            </span>
+          </div>
+          <div style={{ fontSize: '11px', color: '#CBD5E1' }}>{hoveredPackage.summary}</div>
+          <div style={{ fontSize: '10px', color: hoveredPackage.color, marginTop: '5px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+            Click package crate to inspect payload
           </div>
         </div>
       )}
@@ -518,14 +629,14 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
           position: 'absolute',
           top: '12px',
           right: '12px',
-          background: 'rgba(18, 22, 26, 0.75)',
+          background: 'rgba(18, 22, 26, 0.78)',
           border: '1px solid #222B35',
           borderRadius: '4px',
           padding: '6px 10px',
           fontSize: '11px',
           color: '#848E9C',
           display: 'flex',
-          gap: '12px',
+          gap: '10px',
           pointerEvents: 'none'
         }}
       >
@@ -533,7 +644,7 @@ export const DataFactory3D: React.FC<DataFactory3DProps> = ({
         <span>•</span>
         <span>Scroll to zoom</span>
         <span>•</span>
-        <span>Click node to inspect</span>
+        <span>Click machine or package crate</span>
       </div>
     </div>
   );

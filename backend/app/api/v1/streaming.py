@@ -28,6 +28,18 @@ async def get_streaming_status() -> Dict[str, Any]:
     return await stream_runtime.status_snapshot()
 
 
+@router.get("/streaming/hot-sources", summary="List all registered live hot data sources and their telemetry")
+async def get_hot_sources() -> Dict[str, Any]:
+    """Return status, endpoint, active symbols, and event counts for all hot streaming sources."""
+    sources = stream_runtime.all_hot_sources_stats()
+    return {
+        "count": len(sources),
+        "active_count": sum(1 for s in sources if s.get("connected")),
+        "total_received": sum(int(s.get("received_count", 0)) for s in sources),
+        "sources": sources,
+    }
+
+
 @router.get("/streaming/dlq", summary="List quarantined Dead-Letter Queue events")
 async def list_dlq_events(
     limit: int = Query(50, ge=1, le=200),

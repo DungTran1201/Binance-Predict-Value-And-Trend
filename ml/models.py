@@ -1,6 +1,6 @@
 """Trained CPU-friendly machine learning models for crypto return and direction forecasting."""
 
-from typing import List, Dict, Tuple, Optional
+from typing import Callable, Dict, List, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import RobustScaler
@@ -20,6 +20,34 @@ class _ConstantClassFallback:
         return np.column_stack([p0, p1])
 
 
+_ESTIMATOR_FACTORIES: Dict[str, Callable[[], Tuple[object, object]]] = {
+    "ridge": lambda: (
+        Ridge(alpha=1.0),
+        LogisticRegression(C=1.0, max_iter=500),
+    ),
+    "gradient_boosting": lambda: (
+        HistGradientBoostingRegressor(
+            max_iter=100,
+            learning_rate=0.05,
+            max_depth=5,
+            random_state=42,
+        ),
+        HistGradientBoostingClassifier(
+            max_iter=100,
+            learning_rate=0.05,
+            max_depth=5,
+            random_state=42,
+        ),
+    ),
+}
+
+
+def build_estimator_pair(model_type: str) -> Tuple[object, object]:
+    """Factory creating a (regressor, classifier) pair for a supported model type."""
+    factory = _ESTIMATOR_FACTORIES.get(model_type, _ESTIMATOR_FACTORIES["gradient_boosting"])
+    return factory()
+
+
 class CryptoTimeSeriesModel:
     """Supervised CPU-friendly ML model for multi-horizon price and direction forecasting."""
 
@@ -37,23 +65,7 @@ class CryptoTimeSeriesModel:
         self.scaler = RobustScaler()
         self.feature_names: List[str] = []
         self.residual_std: float = 0.02
-
-        if model_type == "ridge":
-            self.regressor = Ridge(alpha=1.0)
-            self.classifier = LogisticRegression(C=1.0, max_iter=500)
-        else:
-            self.regressor = HistGradientBoostingRegressor(
-                max_iter=100,
-                learning_rate=0.05,
-                max_depth=5,
-                random_state=42,
-            )
-            self.classifier = HistGradientBoostingClassifier(
-                max_iter=100,
-                learning_rate=0.05,
-                max_depth=5,
-                random_state=42,
-            )
+        self.regressor, self.classifier = build_estimator_pair(model_type)
 
     def fit(
         self,
